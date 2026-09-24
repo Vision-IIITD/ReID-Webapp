@@ -1,0 +1,42 @@
+frontend/node_modules/
+frontend/build/
+frontend/src/test
+backend/ObjectDetection/models/logs_files/
+backend/cleanup.py
+frontend/update-env-ip.bat
+uploads/
+image.jpg
+resized_images.zip
+test.py
+backend/ObjectDetection/models/YOLO/runs/detect
+backend/ObjectDetection/models/YOLO/runs/train/wii_28_072/weights/best.pt
+backend/ObjectDetection/models/YOLO/runs/train/wii_28_072/weights/bestx.pt
+backend/BirdCount/model_files/pth/original.pth
+backend/requirements_updated.txt
+backend/uploads
+backend/ReID/MiewID_Scripts/
+backend/latest_virtenv_environment.yml
+
+start-app.bat
+
+# Environment files: real ones stay local, *.example templates are committed
+backend/.env
+frontend/.env.development
+.env.local
+
+# Python
+__pycache__/
+
+# Node
+node_modules/
+
+# IDE/Editor
+.idea/
+.vscode/
+.DS_Store
+
+# Misc Text files
+IssuesToBeResolved.txt
+TASKS.md
+miscMarkDownFiles/
+migration/
