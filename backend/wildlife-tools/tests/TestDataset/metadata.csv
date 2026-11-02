@@ -1,0 +1,5 @@
+image_id,identity,path,split
+image_1,a,images/identity_a/image_1.JPG,train
+image_2,a,images/identity_a/image_2.JPG,test
+image_3,b,images/identity_b/image_3.JPG,train
+image_4,b,images/identity_b/image_4.JPG,test

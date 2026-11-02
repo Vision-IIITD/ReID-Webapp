@@ -1,0 +1,14 @@
+.region-container{
+    text-align: center;
+    padding: 40px 20px;
+    background: linear-gradient(to right, #e3f2fd, #bbdefb);
+    min-height: 100vh;
+}
+.button{
+    background: #984caf;
+    color: #fff;
+}
+
+.button:hover {
+    background: linear-gradient(135deg, #3498db, #9b59b6);
+}
