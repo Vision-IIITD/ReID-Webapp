@@ -3,7 +3,6 @@ import datetime
 import os
 import time
 import jwt
-import asyncio
 import random
 import string
 from fastapi import APIRouter, HTTPException, Depends, Response, Request, Form
@@ -25,8 +24,6 @@ ALGORITHM = "HS256"
 # Sliding expiry: a login lasts this long after the last activity (renewed by renew_access_token below).
 ACCESS_TOKEN_EXPIRE_DAYS = int(os.getenv("ACCESS_TOKEN_EXPIRE_DAYS", "30"))
 ACCESS_TOKEN_LIFETIME = datetime.timedelta(days=ACCESS_TOKEN_EXPIRE_DAYS)
-OD_CLEANUP_DELAY_SECONDS = 60 * 60   # non-consented Object Detection images; unrelated to the token lifetime
-ENABLE_OBJECT_DETECTION = os.getenv("ENABLE_OBJECT_DETECTION", "false").lower() == "true"
 RECAPTCHA_SECRET_KEY = os.getenv("RECAPTCHA_SECRET_KEY")
 ENABLE_CAPTCHA = os.getenv("ENABLE_CAPTCHA", "true").lower() == "true"
 
@@ -120,7 +117,6 @@ async def login(
                 access_token = create_access_token(data=access_token_data)
                 response = Response(content="Login successful")
                 set_access_cookie(response, access_token)
-                schedule_cleanup(user_id)
                 return response
     except HTTPException as e:
         raise e
@@ -150,21 +146,6 @@ async def logout(
     request: Request,
     user_id: int = Depends(get_current_user)
 ):
-    try:
-        schedule_cleanup(user_id)
-
-        # try:
-        #     from ReID.api.auto_truncate_utils import cleanup_non_consented_reid_data
-        #     cleanup_non_consented_reid_data()
-        #     logger.info(f"Cleaned up non-consented ReID data for user {user_id} during logout.")
-        # except ImportError:
-        #     logger.warning("ReID cleanup module (auto_truncate_utils) not found. Skipping ReID cleanup.")
-        # except Exception as e:
-        #     logger.error(f"Error during ReID data cleanup for user {user_id}: {e}")
-
-    except Exception as e:
-        logger.error(f"General error during logout cleanup phase for user {user_id}: {e}")
-
     response = Response(status_code=204)
     response.delete_cookie("access_token", path="/")
     return response
@@ -210,8 +191,6 @@ async def login_guest(
                 access_token_data = {"sub": str(user_id)}
                 access_token = create_access_token(data=access_token_data)
 
-                schedule_cleanup(user_id)
-
                 response_body = {
                     "message": "Guest login successful. Save your credentials.",
                     "username": guest_username,
@@ -225,19 +204,6 @@ async def login_guest(
         logger.error(f"Guest login error: {e}")
         conn.rollback()
         raise HTTPException(status_code=500, detail="Internal server error during guest login.")
-
-async def delayed_cleanup(user_id: int):
-    await asyncio.sleep(OD_CLEANUP_DELAY_SECONDS)
-    try:
-        from ObjectDetection.api.cleanup import perform_cleanup
-        perform_cleanup(user_id)
-        logger.info(f"Scheduled cleanup for user {user_id} completed successfully.")
-    except Exception as e:
-        logger.error(f"Error during scheduled cleanup for user {user_id}: {e}")
-
-def schedule_cleanup(user_id: int):
-    if ENABLE_OBJECT_DETECTION:   # nothing to clean up in reid_only mode
-        asyncio.create_task(delayed_cleanup(user_id))
 
 @router.post("/signup")
 async def signup(

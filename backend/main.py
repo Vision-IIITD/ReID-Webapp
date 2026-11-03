@@ -3,15 +3,11 @@ from apscheduler.schedulers.background import BackgroundScheduler
 import os
 
 from fastapi import FastAPI, Request, Response
-from fastapi.staticfiles import StaticFiles
 from starlette.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from Common.db.initialize_database import initialize_database
-from Common.shared_utils import logger, UPLOAD_DIR
-from Common.api.images import router as common_images_router
-from Common.api.upload import router as upload_router
-from Common.api.download import router as download_router
+from Common.shared_utils import logger
 from Common.api.auth import router as auth_router, renew_access_token
 from Common.api.admin import router as admin_router
 
@@ -41,7 +37,6 @@ if ENABLE_BIRD_COUNT:
     from transformers import CLIPModel, CLIPProcessor
 
 app = FastAPI()
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 origins = [
     "http://localhost:3000",
@@ -126,9 +121,6 @@ async def startup_event():
 
 
 # Common routers (always included)
-app.include_router(upload_router)
-app.include_router(download_router)
-app.include_router(common_images_router)
 app.include_router(auth_router, prefix="/auth", tags=["auth"])
 app.include_router(admin_router)
 

@@ -1,7 +1,6 @@
 import os
 import psycopg2
 from psycopg2.extras import DictCursor
-from fastapi import Request, HTTPException
 import logging
 from dotenv import load_dotenv
 from logging.config import dictConfig
@@ -50,26 +49,6 @@ REID_UPLOAD_DIR = os.getenv('REID_UPLOAD_DIR')
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(os.path.join(UPLOAD_DIR, "reid"), exist_ok=True)
 
-MODEL_TYPE_OBJECT_DETECTION = 1
-MODEL_TYPE_BIRD_COUNT = 2
-
 def get_db_connection():
     conn = psycopg2.connect(**DB_CONFIG, cursor_factory=DictCursor)
     return conn
-
-def get_database_url(db_name=None):
-    """Get database URL for SQLAlchemy"""
-    config = DB_CONFIG.copy()
-    if db_name:
-        config["dbname"] = db_name
-    
-    return f"postgresql://{config['user']}:{config['password']}@{config['host']}:{config['port']}/{config['dbname']}"
-
-def raise_not_found(detail: str = "Resource not found"):
-    raise HTTPException(status_code=404, detail=detail)
-
-def raise_unauthorized(detail: str = "Unauthorized"):
-    raise HTTPException(status_code=401, detail=detail)
-
-async def get_model(request: Request):
-    return request.app.state.model
