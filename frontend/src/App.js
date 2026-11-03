@@ -6,7 +6,6 @@ import Login from "./Common/Login";
 import Signup from "./Common/SignUp";
 import RidLandingPage from "./ReID/components/LandingPage";
 import RidCollage from "./ReID/components/Collage";
-import AdminDashboard from "./Common/AdminDashboard";
 
 function App() {
   return (
@@ -37,7 +36,6 @@ function App() {
                     }
                   />
                   <Route path="/reid/collage" element={<RidCollage />} />
-                  <Route path="/admin" element={<AdminDashboard />} />
                 </Routes>
               </ProtectedRoute>
             }

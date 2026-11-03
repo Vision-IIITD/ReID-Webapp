@@ -1,16 +1,10 @@
-import React, { useState, useRef } from "react";
+import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import ReCAPTCHA from "react-google-recaptcha";
 import styles from "./SignUp.module.css";
-
-// Read feature flag for CAPTCHA
-const ENABLE_CAPTCHA = process.env.REACT_APP_ENABLE_CAPTCHA === 'true';
 
 const Signup = () => {
   const navigate = useNavigate();
-  const recaptchaRef = useRef(null);
   const [loading, setLoading] = useState(false);
-  const [captchaValue, setCaptchaValue] = useState(null);
   const [form, setForm] = useState({
     username: "",
     email: "",
@@ -24,10 +18,6 @@ const Signup = () => {
 
   const handleChange = (e) => {
     setForm({ ...form, [e.target.name]: e.target.value });
-  };
-
-  const onCaptchaChange = (value) => {
-    setCaptchaValue(value);
   };
 
   const handleSubmit = async (e) => {
@@ -50,12 +40,6 @@ const Signup = () => {
       return;
     }
 
-    // Only check CAPTCHA if enabled
-    if (ENABLE_CAPTCHA && !captchaValue) {
-      setError("Please complete the reCAPTCHA.");
-      return;
-    }
-
     setLoading(true);
     setError("");
     const formData = new FormData();
@@ -64,7 +48,6 @@ const Signup = () => {
       formData.append("email", form.email);
     }
     formData.append("password", form.password);
-    formData.append("captcha_value", captchaValue);
 
     try {
       const response = await fetch(
@@ -146,15 +129,6 @@ const Signup = () => {
             Password must be between {passwordMin} and {passwordMax} characters.
           </p>
 
-          {ENABLE_CAPTCHA && (
-            <div className={styles.recaptchaContainer}>
-              <ReCAPTCHA
-                ref={recaptchaRef}
-                sitekey={process.env.REACT_APP_CAPTCHA_SITE_KEY}
-                onChange={onCaptchaChange}
-              />
-            </div>
-          )}
           {error && <p className={styles.ErrorText}>{error}</p>}
           <button type="submit" disabled={loading}>
             {loading ? "Signing up..." : "Sign Up"}

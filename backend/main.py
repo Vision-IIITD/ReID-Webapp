@@ -7,7 +7,6 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from Common.db.initialize_database import initialize_database
 from Common.shared_utils import logger
 from Common.api.auth import router as auth_router, renew_access_token
-from Common.api.admin import router as admin_router
 
 from ReID.api.reid import router as reid_router
 
@@ -61,9 +60,8 @@ async def startup_event():
         raise RuntimeError("Could not initialize application")
 
 
-# Common routers (always included)
+# Auth router
 app.include_router(auth_router, prefix="/auth", tags=["auth"])
-app.include_router(admin_router)
 
 # ReID routers (always included)
 app.include_router(reid_router, prefix="/reid")

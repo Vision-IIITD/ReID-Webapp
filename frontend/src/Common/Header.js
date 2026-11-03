@@ -12,15 +12,7 @@ const ntcaLogoPath = "/assets/static/ntca_logo.webp";
 const Header = ({ activeLink, showNotification, children }) => {
   const navigate = useNavigate();
   const [menuOpen, setMenuOpen] = useState(false);
-  const [isAdmin, setIsAdmin] = useState(false);
   const menuRef = useRef(null);
-
-  useEffect(() => {
-    axios
-      .get("/auth/me")
-      .then((res) => setIsAdmin(res.data.is_admin))
-      .catch(() => setIsAdmin(false));
-  }, []);
 
   const handleLogout = async () => {
     setMenuOpen(false);
@@ -72,13 +64,6 @@ const Header = ({ activeLink, showNotification, children }) => {
             </button>
             {menuOpen && (
               <ul className={styles["menu-list"]}>
-                {isAdmin && (
-                  <li>
-                    <Link to="/admin" onClick={() => setMenuOpen(false)}>
-                      Admin Dashboard
-                    </Link>
-                  </li>
-                )}
                 <li>
                   <button onClick={handleLogout}>Logout</button>
                 </li>
