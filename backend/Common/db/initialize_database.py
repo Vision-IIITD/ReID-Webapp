@@ -13,7 +13,9 @@ from Common.shared_utils import DB_CONFIG, logger
 load_dotenv()
 
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
-CLASSES_YAML = Path(__file__).parent.parent.parent / "ObjectDetection/models/YOLO/data/wii_aite_2022_testing.yaml"
+# The 98 species names that seed the `classes` table (ids = list index). Formerly the YOLO
+# dataset yaml; moved here unchanged so the ids stay stable.
+CLASSES_YAML = Path(__file__).parent / "species_classes.yaml"
 
 # schema.sql type -> what Postgres' format_type() prints. Anything else passes through lowercased.
 TYPE_NAMES = {
