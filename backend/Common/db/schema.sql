@@ -26,74 +26,6 @@ CREATE TABLE IF NOT EXISTS species_individual_counters (
     next_individual_id INTEGER DEFAULT 1
 );
 
-CREATE TABLE IF NOT EXISTS images (
-    id SERIAL PRIMARY KEY,
-    filename VARCHAR(255) NOT NULL,
-    filepath VARCHAR(255) NOT NULL,
-    width FLOAT NOT NULL,
-    height FLOAT NOT NULL,
-    user_id INTEGER REFERENCES users(id),
-    model_type INTEGER NOT NULL,
-    consent BOOLEAN DEFAULT false,
-    created_at TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS model_predicted_boxes (
-    id SERIAL PRIMARY KEY,
-    image_id INTEGER REFERENCES images(id),
-    class_id INTEGER REFERENCES classes(id),
-    x FLOAT NOT NULL,
-    y FLOAT NOT NULL,
-    width FLOAT NOT NULL,
-    height FLOAT NOT NULL,
-    confidence FLOAT NOT NULL,
-    created_at TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS user_annotated_boxes (
-    id SERIAL PRIMARY KEY,
-    image_id INTEGER REFERENCES images(id),
-    user_id INTEGER REFERENCES users(id),
-    class_id INTEGER REFERENCES classes(id),
-    x FLOAT NOT NULL,
-    y FLOAT NOT NULL,
-    width FLOAT NOT NULL,
-    height FLOAT NOT NULL,
-    confidence FLOAT NOT NULL,
-    created_at TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS active_learning_boxes (
-    id SERIAL PRIMARY KEY,
-    image_id INTEGER REFERENCES images(id),
-    user_id INTEGER REFERENCES users(id),
-    class_id INTEGER REFERENCES classes(id),
-    x FLOAT NOT NULL,
-    y FLOAT NOT NULL,
-    width FLOAT NOT NULL,
-    height FLOAT NOT NULL,
-    confidence FLOAT NOT NULL,
-    created_at TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS annotations (
-    id SERIAL PRIMARY KEY,
-    image_id INTEGER REFERENCES images(id),
-    width FLOAT NOT NULL,
-    height FLOAT NOT NULL,
-    cluster_centers JSONB NOT NULL,
-    created_at TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS active_learning_rankings (
-    id SERIAL PRIMARY KEY,
-    image_id INTEGER REFERENCES images(id),
-    algorithm_type VARCHAR(50) NOT NULL,
-    ranking_score FLOAT NOT NULL,
-    created_at TIMESTAMP DEFAULT NOW(),
-    UNIQUE(image_id, algorithm_type)
-);
-
 CREATE EXTENSION IF NOT EXISTS vector;
 
 -- ReID Schema
@@ -275,18 +207,3 @@ CREATE INDEX IF NOT EXISTS idx_cluster_assignments_session_iter ON cluster_assig
 CREATE INDEX IF NOT EXISTS idx_cluster_assignments_cluster ON cluster_assignments(session_id, iteration, cluster_label);
 CREATE INDEX IF NOT EXISTS idx_cluster_feedback_session_iter ON cluster_feedback(session_id, iteration);
 CREATE INDEX IF NOT EXISTS idx_cluster_assignments_similarity ON cluster_assignments(session_id, iteration, cluster_label, similarity_to_medoid DESC NULLS LAST);
-
-CREATE TABLE IF NOT EXISTS image_embeddings (
-    image_id INTEGER PRIMARY KEY
-        REFERENCES images(id) ON DELETE CASCADE,
-    embedding vector(512)
-);
-
-CREATE TABLE IF NOT EXISTS active_learning_birdcount (
-    id SERIAL PRIMARY KEY,
-    image_id INTEGER REFERENCES images(id),
-    user_ids INTEGER[] DEFAULT '{}',
-    boxes JSONB NOT NULL,
-    dots JSONB DEFAULT '[]',
-    created_at TIMESTAMP DEFAULT NOW()
-);
