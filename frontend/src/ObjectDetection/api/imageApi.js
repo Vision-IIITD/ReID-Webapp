@@ -1,4 +1,4 @@
-import axiosInstance from "./api.js";
+import axiosInstance from "../../Common/api/api.js";
 import { handleImageApiError, handleRawImageError } from "../utils/error.js";
 
 export const getClasses = async () => {

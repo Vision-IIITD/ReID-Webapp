@@ -1,4 +1,4 @@
-import axiosInstance from "../../ObjectDetection/api/api";
+import axiosInstance from "./api";
 
 export const fetchClasses = () => axiosInstance.get("/classes/");
 

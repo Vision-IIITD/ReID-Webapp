@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
-import styles from "../ObjectDetection/components/styles.module.css";
-import { Link, useNavigate, useLocation } from "react-router-dom";
-import axios from "../ObjectDetection/api/api";
+import styles from "./Header.module.css";
+import { Link, useNavigate } from "react-router-dom";
+import axios from "./api/api";
 import { FaUserCircle } from "react-icons/fa";
 
 const logoPath = "/assets/static/aiwild.webp";
@@ -13,7 +13,6 @@ const Header = ({ activeLink, showNotification, children }) => {
   const navigate = useNavigate();
   const [menuOpen, setMenuOpen] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
-  const location = useLocation();
   const menuRef = useRef(null);
 
   useEffect(() => {
@@ -26,13 +25,7 @@ const Header = ({ activeLink, showNotification, children }) => {
   const handleLogout = async () => {
     setMenuOpen(false);
     try {
-      console.log(location);
-      const isComingFromReID = location.pathname.includes('/reid') || location.pathname.includes('/re-identification');
-      if(!isComingFromReID){
-        await axios.delete("/cleanup");
-      }
       await axios.post("/auth/logout");
-      sessionStorage.removeItem("isGuest");
       navigate("/login");
     } catch (error) {
       console.error("Logout failed:", error);

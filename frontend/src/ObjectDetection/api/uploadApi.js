@@ -1,4 +1,4 @@
-import axiosInstance from "./api.js";
+import axiosInstance from "../../Common/api/api.js";
 import { handleUploadApiError } from "../utils/error.js";
 
 const allowedExtensions = ["jpeg", "jpg", "png"];

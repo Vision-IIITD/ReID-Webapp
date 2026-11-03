@@ -1,6 +1,6 @@
 import React, { useState, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { loginUser, loginGuest } from "../ObjectDetection/api/authApi";
+import { loginUser, loginGuest } from "./api/authApi";
 import loginStyles from "./Login.module.css";
 import ReCAPTCHA from "react-google-recaptcha";
 import { FaEye, FaEyeSlash } from "react-icons/fa";

@@ -1,9 +1,5 @@
 import axiosInstance from "./api";
 
-export const logout = async () => {
-  return await axiosInstance.post("/auth/logout");
-};
-
 export const loginUser = async (username, password, captchaValue) => {
   const params = new URLSearchParams();
   params.append("username", username);
