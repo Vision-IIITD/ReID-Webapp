@@ -1,0 +1,27 @@
+# Secrets: passed at runtime by docker-compose (env_file), never baked into the image.
+.env
+
+# Python bytecode from local runs.
+**/__pycache__
+**/*.pyc
+
+# Runtime data: lives in named volumes (uploads, reid_uploads, model_cache).
+uploads
+reid_uploads
+model_cache
+
+# Not installed and not imported by the app.
+wildlife-tools
+
+# Research scripts (gitignored).
+ReID/MiewID_Scripts
+
+# Model weights: downloaded into the image by the Dockerfile (gdown), not copied from the host.
+ReID/model_files
+
+# Gitignored conda export; the image installs from latest_virtenv_requirements.txt.
+latest_virtenv_environment.yml
+
+# Build files themselves.
+Dockerfile
+.dockerignore

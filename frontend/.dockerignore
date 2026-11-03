@@ -1,0 +1,12 @@
+# Installed inside the image by npm ci.
+node_modules
+
+# Production build output (not used: the container runs the dev server).
+build
+
+# Env files: values are passed at runtime by docker-compose (env_file + environment).
+.env*
+
+# Build files themselves.
+Dockerfile
+.dockerignore

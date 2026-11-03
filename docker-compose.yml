@@ -1,17 +1,39 @@
+# Values read from ./.env (next to this file, gitignored by "*.env"):
+#   POSTGRES_PASSWORD  required, must equal DB_PASSWORD in backend/.env
+#   FRONTEND_PORT      optional, host port for the web UI (default 3000)
+
 services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in ./.env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"   # this machine only (psql/pgAdmin); delete the line to hide the DB entirely
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
   backend:
+    build: ./backend
     container_name: backend
-    # build: ./backend # uncomment this line if you want to build the image from the Dockerfile
-    image: adminvision/backend:latest
     env_file:
       - ./backend/.env
-    environment:
-      - PYTHONUNBUFFERED=1
-    # uncomment below lines if you want to expose the backend service to the host machine
     ports:
       - "8000:8000"
     volumes:
-      - ./uploads:/app/uploads  # Mount uploads directory for file persistence
+      - uploads:/app/uploads                                  # UPLOAD_DIR=uploads (joined under /app)
+      - reid_uploads:/app/reid_uploads                        # REID_UPLOAD_DIR=/app/reid_uploads (read raw)
+      - model_cache:/app/model_cache                          # HF_HOME + TORCH_HOME (Dockerfile)
+      # The flank .pth and the MiewID checkpoint are baked into the image by the Dockerfile (gdown).
+      # To use weights from the host instead, uncomment (the mount hides the baked files):
+      # - ./backend/ReID/model_files:/app/ReID/model_files:ro
     deploy:
       resources:
         reservations:
@@ -20,35 +42,28 @@ services:
               count: 1
               capabilities: [gpu]
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     restart: unless-stopped
-    entrypoint: ["/bin/bash", "-c", "uvicorn main:app --reload --host 0.0.0.0 --port 8000 || tail -f /dev/null"]
-  frontend:
-    container_name: frontend
-    # build: ./frontend # uncomment this line if you want to build the image from the Dockerfile
-    image: adminvision/frontend:latest
-    environment:
-      # Uncomment and complete your IP address below
-      - REACT_APP_API_BASE_URL=${REACT_APP_API_BASE_URL}
 
+  frontend:
+    build: ./frontend
+    container_name: frontend
     env_file:
-      - ./frontend/.env.development
+      - ./frontend/.env.development          # REACT_APP_API_BASE_URL
+    environment:                             # overrides env_file
+      HOST: 0.0.0.0
+      PORT: "3000"                           # container port, fixed; the host port is FRONTEND_PORT
+      WDS_SOCKET_PORT: "${FRONTEND_PORT:-3000}"   # browser's live-reload socket goes to the host port
+      BROWSER: none
     ports:
-      - "3000:3012"
+      - "${FRONTEND_PORT:-3000}:3000"
     depends_on:
       - backend
-  db:
-    container_name: db
-    image: pgvector/pgvector:pg16
-    # uncomment below lines if you want to expose the database service to the host machine
-    ports:
-      - "5432:5432"
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD} 
-      POSTGRES_DB: wildlife_monitoring
-    volumes:
-      - db-data:/var/lib/postgresql/data
+    restart: unless-stopped
 
 volumes:
   db-data:
+  uploads:
+  reid_uploads:
+  model_cache:

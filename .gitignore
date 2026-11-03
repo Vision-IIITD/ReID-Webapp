@@ -43,4 +43,8 @@ TASKS.md
 miscMarkDownFiles/
 migration/
 
+# Runtime data of the backend (relative REID_UPLOAD_DIR, HF/Torch cache)
+backend/reid_uploads/
+backend/model_cache/
+
 CLAUDE.md
