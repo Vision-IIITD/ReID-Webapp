@@ -34,7 +34,7 @@ const Header = ({ activeLink, showNotification, children }) => {
   return (
     <header className={styles["App-header"]}>
       <div className={styles["top-bar"]}>
-        <img src={logoPath} alt="AIWilD Logo" className={styles["logo"]} />
+        {/* <img src={logoPath} alt="AIWilD Logo" className={styles["logo"]} /> */}
 
         <nav className={styles["nav-links"]}>
           <Link
@@ -49,7 +49,7 @@ const Header = ({ activeLink, showNotification, children }) => {
             Team
           </a>
           <a
-            href="mailto:ameya21447@iiitd.ac.in"
+            href="mailto:anands@iiitd.ac.in"
             className={styles["nav-link"]}
           >
             Contact Us
