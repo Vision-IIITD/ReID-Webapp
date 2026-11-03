@@ -1,17 +1,12 @@
 frontend/node_modules/
 frontend/build/
 frontend/src/test
-backend/ObjectDetection/models/logs_files/
 backend/cleanup.py
 frontend/update-env-ip.bat
 uploads/
 image.jpg
 resized_images.zip
 test.py
-backend/ObjectDetection/models/YOLO/runs/detect
-backend/ObjectDetection/models/YOLO/runs/train/wii_28_072/weights/best.pt
-backend/ObjectDetection/models/YOLO/runs/train/wii_28_072/weights/bestx.pt
-backend/BirdCount/model_files/pth/original.pth
 backend/requirements_updated.txt
 backend/uploads
 backend/ReID/MiewID_Scripts/

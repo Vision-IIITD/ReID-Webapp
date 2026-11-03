@@ -69,7 +69,7 @@ const Collage = () => {
   useEffect(() => {
     // Redirect if no session ID
     if (!sessionId) {
-      navigate('/re-identification-landing-page');
+      navigate('/');
       return;
     }
   }, [sessionId, navigate]);
@@ -222,7 +222,7 @@ const Collage = () => {
   }, [sessionId, fetchResults, processing, processingStatus]);
 
   const handleBackToUpload = () => {
-    navigate('/re-identification-landing-page');
+    navigate('/');
   };
 
   const handleDownloadResults = async () => {

@@ -29,3 +29,9 @@ p {
   color: #666;
   margin-bottom: 1rem;
 }
+
+/* Hides the webpack dev-server error overlay (an <iframe> appended to <body>). Carried over
+   from the deleted HomePage.module.css; no effect on production builds. */
+body > iframe {
+  display: none;
+}
