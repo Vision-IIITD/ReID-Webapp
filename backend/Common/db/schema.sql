@@ -165,6 +165,18 @@ CREATE TABLE IF NOT EXISTS cluster_representatives (
     UNIQUE(session_id, cluster_label)
 );
 
+-- One row per finalised cluster number of a session. The tick locks every current member of the
+-- cluster (their must-links to the medoid are derived on read, never stored); the cross deletes the
+-- row. gender: one of the values in CLUSTER_GENDERS (reid.py), NULL when not set.
+CREATE TABLE IF NOT EXISTS finalized_clusters (
+    id SERIAL PRIMARY KEY,
+    session_id VARCHAR(255) REFERENCES reid_sessions(id) ON DELETE CASCADE,
+    cluster_label INTEGER NOT NULL,
+    gender VARCHAR(20),
+    created_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE(session_id, cluster_label)
+);
+
 -- Store distance matrices (metadata only, actual matrix saved as numpy file)
 CREATE TABLE IF NOT EXISTS distance_matrices (
     id SERIAL PRIMARY KEY,
