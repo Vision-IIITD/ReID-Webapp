@@ -28,6 +28,11 @@ FLANK_ENCODING = {"left": 1.0, "right": -1.0}
 # are above every number the session has stored, so the results endpoints sort by number.
 STABLE_ID_MIN_JACCARD = 0.2
 
+# Outlier suggestions written per cluster by store_clustering_results. 0 since 2026-11-13: outliers
+# are no longer suggested under clusters (a replacement mechanism is planned). The readers of the
+# stored suggestion rows stay, because earlier iterations still hold them. Set to 5 to restore.
+OUTLIER_SUGGESTIONS_PER_CLUSTER = 0
+
 # DEBUG: Custom debug output
 DEBUG_FILE = "/aim-wc-webapp/temp_dev_storage/debugging_webapp/2611.txt"
 def debug_log(msg, pre_msg=None):
@@ -499,12 +504,15 @@ class ClusteringManager:
             medoid_indices: dict {cluster_id: sample_index}
             image_ids: List of database image IDs
             iteration: Current iteration number
-            top_k: Number of outliers to suggest per cluster (default: 5)
+            top_k: Number of outliers to suggest per cluster (default: OUTLIER_SUGGESTIONS_PER_CLUSTER); 0 = none
 
         Returns:
             suggestions: dict {cluster_id: [(outlier_idx, similarity), ...]}
         """
         from sklearn.metrics.pairwise import cosine_similarity
+        if top_k <= 0:
+            logger.info("Outlier suggestions disabled (top_k=0) - none generated")
+            return {}
 
         if self.features is None:
             self.features = self._load_features()
@@ -734,7 +742,7 @@ class ClusteringManager:
             logger.error(f"Error loading Jaccard distance matrix: {e}")
             return None
 
-    def store_clustering_results(self, iteration, labels, image_ids, medoids, outlier_top_k=5):
+    def store_clustering_results(self, iteration, labels, image_ids, medoids, outlier_top_k=OUTLIER_SUGGESTIONS_PER_CLUSTER):
         """
         Store clustering results to database with similarity scores and outlier suggestions
 
@@ -743,7 +751,7 @@ class ClusteringManager:
             labels: Cluster labels for each image
             image_ids: List of image IDs corresponding to labels
             medoids: Dictionary mapping cluster_id -> image_index
-            outlier_top_k: Number of outlier suggestions per cluster (default: 5)
+            outlier_top_k: Number of outlier suggestions per cluster (default: OUTLIER_SUGGESTIONS_PER_CLUSTER); 0 = none
         """
         try:
             # Load features if not already loaded

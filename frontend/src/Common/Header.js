@@ -45,9 +45,6 @@ const Header = ({ activeLink, showNotification, children }) => {
             Home
           </Link>
           {children}
-          <a href="#" className={styles["nav-link"]}>
-            Team
-          </a>
           <a
             href="mailto:anands@iiitd.ac.in"
             className={styles["nav-link"]}
