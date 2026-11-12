@@ -895,6 +895,23 @@
   border-radius: 10px;
 }
 
+/* Gender of a finalised cluster: under the representative when expanded, in the header line when minimised */
+.gender-select {
+  margin-top: 5px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid #dcdde1;
+  border-radius: 4px;
+  background: white;
+  font-size: 12px;
+  color: #2c3e50;
+}
+
+.cluster-header .gender-select {
+  width: auto;
+  margin-top: 0;
+}
+
 .match-details p {
   margin: 0 0 15px 0;
   color: #2c3e50;

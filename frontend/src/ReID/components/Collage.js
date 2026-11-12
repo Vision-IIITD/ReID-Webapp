@@ -21,6 +21,8 @@ const feedbackRowsToMap = (rows) => {
   });
   return map;
 };
+// Gender labels a finalised cluster may carry; must match CLUSTER_GENDERS in reid.py
+const CLUSTER_GENDERS = ['Male', 'Female', 'Lactating Female', 'Cub', 'Unknown'];
 
 const Collage = () => {
   const location = useLocation();
@@ -883,6 +885,39 @@ const Collage = () => {
     if (next.has(clusterId)) next.delete(clusterId); else next.add(clusterId);
     return next;
   });
+  // Gender of a finalised cluster; the server validates and answers with the finalised set
+  const handleSetGender = async (clusterId, gender) => {
+    try {
+      const response = await apiFetch(`${API_BASE_URL}/reid/cluster-gender`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, cluster_label: clusterId, gender })
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try { detail = (await response.json()).detail || detail; } catch (e) { /* keep status */ }
+        throw new Error(detail);
+      }
+      const data = await response.json();
+      const fin = {};
+      (data.finalized || []).forEach(r => { fin[r.cluster_label] = r.gender ?? null; });
+      setFinalized(fin);
+    } catch (error) {
+      console.error('Setting gender failed:', error);
+      alert(`Could not save the gender: ${error.message}`);
+    }
+  };
+  const genderSelect = (clusterId) => (
+    <select
+      className="gender-select"
+      value={finalized[clusterId] || ''}
+      onChange={(e) => handleSetGender(clusterId, e.target.value || null)}
+      title="Gender of this individual"
+    >
+      <option value="">— gender —</option>
+      {CLUSTER_GENDERS.map(g => <option key={g} value={g}>{g}</option>)}
+    </select>
+  );
 
   // Keyboard shortcuts in the clustering compare dialog. Left/Right step through the current
   // cluster's images in grid order (members, then suggested outliers, all pages), or in merge
@@ -1242,6 +1277,7 @@ const Collage = () => {
                   </button>
                   <h2>Cluster {cluster.cluster_id}</h2>
                   {isFinal && <span className="finalized-badge">finalised</span>}
+                  {isFinal && isCollapsed && genderSelect(cluster.cluster_id)}
                   <span className="cluster-count">({cluster.images.length} images total)</span>
                 </div>
               );
@@ -1290,6 +1326,7 @@ const Collage = () => {
                                       </span>
                                     )}
                                   </div>
+                                  {isFinal && genderSelect(cluster.cluster_id)}
                                   <div
                                     className={`quick-feedback-btn-corner correct ${isFinal ? 'selected' : ''}`}
                                     title={isFinal ? 'Finalised' : "Finalise: lock all current members of this cluster. Give any 'no' first and recluster, then finalise."}

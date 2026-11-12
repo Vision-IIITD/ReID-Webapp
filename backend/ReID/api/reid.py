@@ -39,6 +39,9 @@ MAX_FILE_SIZE = 1 * 1024 * 1024 * 1024  # 1 GB , to limit the file size upload
 # and the merge view already treat as the cluster's. NULL flank -> no suffix.
 FLANK_LETTER = {"left": "L", "right": "R"}
 
+# Labels a finalised cluster may carry in finalized_clusters.gender (POST /cluster-gender); NULL = not set
+CLUSTER_GENDERS = ["Male", "Female", "Lactating Female", "Cub", "Unknown"]
+
 # Pipeline will be initialized per session with appropriate model
 
 def run_reid_pipeline_with_model(session_id: str, user_id: int, model_type: str):
@@ -1718,6 +1721,52 @@ async def finalize_cluster(
         raise
     except Exception as e:
         logger.error(f"Finalising cluster failed: {e}", exc_info=True)
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+
+class ClusterGenderRequest(BaseModel):
+    session_id: str
+    cluster_label: int
+    gender: Optional[str] = None   # one of CLUSTER_GENDERS, or null to clear
+
+
+@router.post("/cluster-gender")
+async def set_cluster_gender(
+    request: ClusterGenderRequest,
+    user_id: int = Depends(get_current_user)
+):
+    """Set or clear the gender label of a finalised cluster. Returns the session's finalised clusters."""
+    if request.gender is not None and request.gender not in CLUSTER_GENDERS:
+        raise HTTPException(status_code=400, detail=f"gender must be one of {CLUSTER_GENDERS} or null")
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT clustering_mode FROM reid_sessions WHERE id = %s AND user_id = %s",
+                (request.session_id, user_id)
+            )
+            session = cur.fetchone()
+            if not session:
+                raise HTTPException(status_code=403, detail="Access denied")
+            if not session[0]:
+                raise HTTPException(status_code=400, detail="Session is not in clustering mode")
+
+            cur.execute("""
+                UPDATE finalized_clusters SET gender = %s
+                WHERE session_id = %s AND cluster_label = %s
+            """, (request.gender, request.session_id, request.cluster_label))
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=400, detail=f"Cluster {request.cluster_label} is not finalised")
+            conn.commit()
+            finalized = _finalized_labels(cur, request.session_id)
+        return {"finalized": [{"cluster_label": label, "gender": gender} for label, gender in sorted(finalized.items())]}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Setting cluster gender failed: {e}", exc_info=True)
         conn.rollback()
         raise HTTPException(status_code=500, detail=str(e))
     finally:
