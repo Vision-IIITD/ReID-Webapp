@@ -17,7 +17,7 @@ const fileName = (p) => (p || '').split('/').pop();   // "originals/query/IMG_04
 const feedbackRowsToMap = (rows) => {
   const map = {};
   (Array.isArray(rows) ? rows : []).forEach(r => {
-    map[feedbackKey(r.image_id, r.medoid_id)] = { imageId: r.image_id, medoidId: r.medoid_id, isCorrect: r.is_correct, iteration: r.iteration };
+    map[feedbackKey(r.image_id, r.medoid_id)] = { imageId: r.image_id, medoidId: r.medoid_id, isCorrect: r.is_correct, iteration: r.iteration, source: r.source };
   });
   return map;
 };
@@ -49,6 +49,8 @@ const Collage = () => {
   const [currentIteration, setCurrentIteration] = useState(0);
   const [clusterFeedback, setClusterFeedback] = useState({});  // {"imageId:medoidId": {imageId, medoidId, isCorrect}}
   const [clusterSummary, setClusterSummary] = useState(null);  // Summary stats from API
+  const [finalized, setFinalized] = useState({});          // {cluster_label: gender | null}, mirrored from the server
+  const [collapsed, setCollapsed] = useState(new Set());   // cluster numbers shown as one header line
 
   // Pagination state - per cluster pagination for large clusters
   const [clusterImagePage, setClusterImagePage] = useState({});  // {clusterId: currentPage}
@@ -104,6 +106,11 @@ const Collage = () => {
           setClusterResults(data.clusters || []);
           setCurrentIteration(data.iteration || 0);
           setClusterSummary(data.summary || null);  // Store summary stats
+          // Finalised clusters arrive minimised; the header toggle can expand them
+          const fin = {};
+          (data.clusters || []).forEach(c => { if (c.is_finalized) fin[c.cluster_id] = c.gender ?? null; });
+          setFinalized(fin);
+          setCollapsed(new Set(Object.keys(fin).map(Number)));
 
           // Initialize pagination for each cluster (page 1 by default)
           if (data.clusters) {
@@ -256,7 +263,7 @@ const Collage = () => {
   // Answers given in the round on screen are not reflected in the clustering until a Recluster
   // (a "no" in particular leaves the image in its cluster folder). Refuse the image downloads until then.
   const blockIfFeedbackPending = () => {
-    const pending = Object.values(clusterFeedback).filter(f => f.iteration === currentIteration).length;
+    const pending = Object.values(clusterFeedback).filter(f => f.iteration === currentIteration && f.source !== 'finalize').length;
     if (pending === 0) return false;
     alert(`You have ${pending} answer${pending === 1 ? '' : 's'} from this round that the clustering does not reflect yet. ` +
           `Click "Re-cluster with Feedback" first, then download.`);
@@ -407,7 +414,7 @@ const Collage = () => {
   };
 
   const handleRecluster = async () => {
-    if (Object.keys(clusterFeedback).length === 0) {
+    if (Object.values(clusterFeedback).filter(f => f.source !== 'finalize').length === 0) {
       alert("Please provide some feedback first by marking images as correct (✓) or incorrect (✗)");
       return;
     }
@@ -851,6 +858,32 @@ const Collage = () => {
     if (image) handleClusterImageClick(updated, image, representativeOf(updated));
   };
 
+  // Tick / cross on a cluster's representative. The server writes or deletes the lock rows and the
+  // finalisation; the page then re-reads results and feedback, which also re-applies the collapsed set.
+  const handleFinalize = async (clusterId, value) => {
+    try {
+      const response = await apiFetch(`${API_BASE_URL}/reid/finalize-cluster`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, cluster_label: clusterId, finalized: value })
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try { detail = (await response.json()).detail || detail; } catch (e) { /* keep status */ }
+        throw new Error(detail);
+      }
+      await fetchResults();
+    } catch (error) {
+      console.error('Finalising failed:', error);
+      alert(`Could not ${value ? 'finalise' : 'un-finalise'} the cluster: ${error.message}`);
+    }
+  };
+  const toggleCollapsed = (clusterId) => setCollapsed(prev => {
+    const next = new Set(prev);
+    if (next.has(clusterId)) next.delete(clusterId); else next.add(clusterId);
+    return next;
+  });
+
   // Keyboard shortcuts in the clustering compare dialog. Left/Right step through the current
   // cluster's images in grid order (members, then suggested outliers, all pages), or in merge
   // mode through the representatives shown for the cluster, in their order; Y / N answer (in merge
@@ -870,8 +903,10 @@ const Collage = () => {
       else handleClusterImageClick(cluster, items[i], representativeOf(cluster));
     };
 
-    const answerYes = () => (mergeMode ? selectMergeTarget(cluster.cluster_id, selectedMatch.mergeRep) : handleFeedback(true));
-    const answerNo = () => (mergeMode ? deselectMergeTarget(cluster.cluster_id, selectedMatch.mergeRep) : handleFeedback(false));
+    // A finalised cluster takes no answers from the keyboard either; arrows still walk its images
+    const locked = !mergeMode && (cluster.cluster_id in finalized);
+    const answerYes = () => { if (locked) return; mergeMode ? selectMergeTarget(cluster.cluster_id, selectedMatch.mergeRep) : handleFeedback(true); };
+    const answerNo = () => { if (locked) return; mergeMode ? deselectMergeTarget(cluster.cluster_id, selectedMatch.mergeRep) : handleFeedback(false); };
 
     const onKeyDown = (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -889,7 +924,7 @@ const Collage = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showDialog, selectedMatch, clusterResults, clusterFeedback, mergeMode, allClusterSimilarities, mergeSelectedTarget, sourceCluster]);   // eslint-disable-line react-hooks/exhaustive-deps
+  }, [showDialog, selectedMatch, clusterResults, clusterFeedback, mergeMode, allClusterSimilarities, mergeSelectedTarget, sourceCluster, finalized]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Images the reviewer rejected (CL) in the previous iteration, highlighted in purple wherever they
   // now sit, so a moved image is recognisable. Rows keep the iteration they were given in.
@@ -898,6 +933,8 @@ const Collage = () => {
       .filter(f => !f.isCorrect && f.iteration === currentIteration - 1)
       .map(f => f.imageId)
   );
+  // Lock rows written by finalising a cluster are not answers: they enable nothing and block nothing
+  const userAnswerCount = Object.values(clusterFeedback).filter(f => f.source !== 'finalize').length;
 
   // Dialog, clustering results only: the open image may become the representative when it is in
   // the medoid's must-link component and is neither the medoid nor the current representative.
@@ -907,6 +944,7 @@ const Collage = () => {
   const canChooseRepresentative = !!dialogCluster && !mergeMode && !!selectedMatch.match.ml_with_medoid
     && selectedMatch.match.gallery_image_id !== dialogCluster.representative_image_id
     && selectedMatch.match.gallery_image_id !== dialogCluster.medoid_image_id;
+  const dialogFinalized = !!dialogCluster && (dialogCluster.cluster_id in finalized);
 
   const getProcessingMessage = () => {
     switch (processingStatus) {
@@ -991,6 +1029,10 @@ const Collage = () => {
               <span className="stat-separator">|</span>
               <span className="stat-item">
                 <strong>Outliers:</strong> {clusterSummary.total_outliers}
+              </span>
+              <span className="stat-separator">|</span>
+              <span className="stat-item">
+                <strong>Finalised:</strong> {clusterSummary.finalized_clusters ?? 0}
               </span>
             </div>
           )}
@@ -1186,15 +1228,32 @@ const Collage = () => {
           /* Normal clustering display */
           <div className="clustering-content">
             {clusterResults.map((cluster) => {
+              const isFinal = cluster.cluster_id in finalized;
+              const isCollapsed = collapsed.has(cluster.cluster_id);
+              const header = (
+                <div className="cluster-header">
+                  <button
+                    type="button"
+                    className="collapse-toggle"
+                    onClick={() => toggleCollapsed(cluster.cluster_id)}
+                    title={isCollapsed ? 'Expand' : 'Minimise'}
+                  >
+                    {isCollapsed ? '▸' : '▾'}
+                  </button>
+                  <h2>Cluster {cluster.cluster_id}</h2>
+                  {isFinal && <span className="finalized-badge">finalised</span>}
+                  <span className="cluster-count">({cluster.images.length} images total)</span>
+                </div>
+              );
+              if (isCollapsed) {
+                return <div key={`cluster-${cluster.cluster_id}`} className="cluster-card collapsed">{header}</div>;
+              }
               const { images: paginatedImages, totalPages, currentPage, totalImages } = getPaginatedClusterImages(cluster);
               const representativeImage = representativeOf(cluster);
 
               return (
                 <div key={`cluster-${cluster.cluster_id}`} className="cluster-card">
-                  <div className="cluster-header">
-                    <h2>Cluster {cluster.cluster_id}</h2>
-                    <span className="cluster-count">({totalImages + 1} images total)</span>
-                  </div>
+                  {header}
 
                   <div className="cluster-images-grid">
                     {/* Display images in rows of 10 (medoid + 9 images) */}
@@ -1231,6 +1290,22 @@ const Collage = () => {
                                       </span>
                                     )}
                                   </div>
+                                  <div
+                                    className={`quick-feedback-btn-corner correct ${isFinal ? 'selected' : ''}`}
+                                    title={isFinal ? 'Finalised' : "Finalise: lock all current members of this cluster. Give any 'no' first and recluster, then finalise."}
+                                    onClick={() => handleFinalize(cluster.cluster_id, true)}
+                                  >
+                                    ✓
+                                  </div>
+                                  {isFinal && (
+                                    <div
+                                      className="quick-feedback-btn-corner incorrect"
+                                      title="Un-finalise this cluster (removes its lock)"
+                                      onClick={() => handleFinalize(cluster.cluster_id, false)}
+                                    >
+                                      ✗
+                                    </div>
+                                  )}
                                 </>
                               )}
                             </div>
@@ -1245,10 +1320,11 @@ const Collage = () => {
                             // Only the answer given for THIS cluster's representative is shown here
                             const feedback = feedbackFor(clusterFeedback, image.image_id, cluster.medoid_image_id);
                             const isOutlier = image.is_outlier_suggestion;
-                            const isRelevantFeedback = !!feedback;
-                            // In the representative's must-link component through earlier answers (ml_with_medoid),
-                            // with no direct answer against this representative: light green, above the purple.
-                            const linked = !isRelevantFeedback && !!image.ml_with_medoid;
+                            const isLock = !!feedback && feedback.source === 'finalize';   // written by finalising, not an answer
+                            const isRelevantFeedback = !!feedback && !isLock;
+                            // In the representative's must-link component through earlier answers (ml_with_medoid)
+                            // or locked by finalisation, with no direct answer: light green, above the purple.
+                            const linked = !isRelevantFeedback && (isLock || !!image.ml_with_medoid);
                             const rejectedBefore = !isRelevantFeedback && !linked && rejectedLastRound.has(image.image_id);
 
                             return (
@@ -1256,6 +1332,7 @@ const Collage = () => {
                                 {/* Outlier badge */}
                                 {isOutlier && <span className="outlier-badge">Suggested</span>}
 
+                                {!isFinal && (<>
                                 {/* Feedback buttons */}
                                 <div
                                   className={`quick-feedback-btn-corner correct ${isRelevantFeedback && feedback.isCorrect ? 'selected' : ''}`}
@@ -1275,6 +1352,7 @@ const Collage = () => {
                                 >
                                   ✗
                                 </div>
+                                </>)}
 
                                 <img
                                   src={getImageUrl(image.image_path)}
@@ -1337,12 +1415,12 @@ const Collage = () => {
             })}
 
             {/* Re-cluster button */}
-            {Object.keys(clusterFeedback).length > 0 && (
+            {userAnswerCount > 0 && (
               <button
                 className="recluster-button"
                 onClick={handleRecluster}
               >
-                Re-cluster with Feedback ({Object.keys(clusterFeedback).length} annotations)
+                Re-cluster with Feedback ({userAnswerCount} annotations)
               </button>
             )}
           </div>
@@ -1567,6 +1645,10 @@ const Collage = () => {
                             Deselect
                           </button>
                         </div>
+                      </div>
+                    ) : dialogFinalized ? (
+                      <div className="feedback-submitted">
+                        <p>This cluster is finalised; its members take no more answers.</p>
                       </div>
                     ) : dialogFeedbackSubmitted && !isChangingFeedback ? (
                       <div className="feedback-submitted">
