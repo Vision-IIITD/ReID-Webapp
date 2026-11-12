@@ -446,6 +446,14 @@
   box-shadow: 0 0 8px rgba(231, 76, 60, 0.3);
 }
 
+/* Must-link-connected to the representative through a chain of earlier answers (ml_with_medoid), with
+   no direct answer against it: a lighter green than a direct "yes". The page applies it only when no
+   direct answer exists, and it wins over the purple rejected-last-round. */
+.cluster-image.linked-match {
+  border: 3px solid rgba(46, 204, 113, 0.45);
+  box-shadow: 0 0 8px rgba(46, 204, 113, 0.15);
+}
+
 /* Outlier suggestion styling - orange border */
 .cluster-image.outlier-suggestion {
   border: 3px solid #FFA500;

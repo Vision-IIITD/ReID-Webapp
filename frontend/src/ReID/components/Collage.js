@@ -1246,7 +1246,10 @@ const Collage = () => {
                             const feedback = feedbackFor(clusterFeedback, image.image_id, cluster.medoid_image_id);
                             const isOutlier = image.is_outlier_suggestion;
                             const isRelevantFeedback = !!feedback;
-                            const rejectedBefore = !isRelevantFeedback && rejectedLastRound.has(image.image_id);
+                            // In the representative's must-link component through earlier answers (ml_with_medoid),
+                            // with no direct answer against this representative: light green, above the purple.
+                            const linked = !isRelevantFeedback && !!image.ml_with_medoid;
+                            const rejectedBefore = !isRelevantFeedback && !linked && rejectedLastRound.has(image.image_id);
 
                             return (
                               <div key={image.image_id} className={`cluster-image-cell ${isOutlier ? 'outlier-cell' : ''}`}>
@@ -1278,16 +1281,19 @@ const Collage = () => {
                                   alt={`Image ${image.image_id}`}
                                   className={`cluster-image
                                     ${isOutlier ? 'outlier-suggestion' : ''}
+                                    ${linked ? 'linked-match' : ''}
                                     ${rejectedBefore ? 'rejected-last-round' : ''}
                                     ${isRelevantFeedback ? (feedback.isCorrect ? 'correct-match' : 'incorrect-match') : ''}`}
                                   onError={handleImageError}
                                   onClick={() => handleClusterImageClick(cluster, image, representativeImage)}
                                   style={{cursor: 'pointer'}}
-                                  title={rejectedBefore
-                                    ? "You rejected this image last round - Click to compare"
-                                    : isOutlier
-                                      ? "Suggested outlier - Click to compare and decide"
-                                      : "Click to compare with representative image"}
+                                  title={linked
+                                    ? "Linked to the representative through earlier answers (indirectly). Click to compare."
+                                    : rejectedBefore
+                                      ? "You rejected this image last round - Click to compare"
+                                      : isOutlier
+                                        ? "Suggested outlier - Click to compare and decide"
+                                        : "Click to compare with representative image"}
                                 />
                               </div>
                             );
