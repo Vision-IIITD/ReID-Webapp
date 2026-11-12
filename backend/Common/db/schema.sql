@@ -150,6 +150,9 @@ CREATE TABLE IF NOT EXISTS cluster_feedback (
     image_id INTEGER REFERENCES uploaded_images(id),
     medoid_id INTEGER REFERENCES uploaded_images(id),
     is_correct BOOLEAN NOT NULL,  -- True = ML pair, False = CL pair
+    -- 'user' = clicked on the page; 'finalize' = written by POST /finalize-cluster for every member of
+    -- a finalised cluster (deleted again when the cluster is un-finalised)
+    source VARCHAR(20) DEFAULT 'user',
     created_at TIMESTAMP DEFAULT NOW()
 );
 

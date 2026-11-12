@@ -457,11 +457,14 @@ async def get_results(session_id: str, user_id: int = Depends(get_current_user))
             # Visual representative per cluster (the user's choice while valid, else the medoid) and,
             # per member, whether it may be chosen: in the medoid's must-link component.
             reps, ml_component = _representatives(cur, session_id, latest_iteration)
+            finalized = _finalized_labels(cur, session_id)
             for cluster in clusters.values():
                 medoid_id = cluster["medoid_image_id"]
                 rep = reps.get(cluster["cluster_id"])
                 cluster["representative_image_id"] = rep["shown"] if rep else medoid_id
                 cluster["representative_is_custom"] = bool(rep and rep["custom"])
+                cluster["is_finalized"] = cluster["cluster_id"] in finalized
+                cluster["gender"] = finalized.get(cluster["cluster_id"])
                 medoid_comp = ml_component.get(medoid_id)
                 for img in cluster["images"]:
                     img["ml_with_medoid"] = (not img.get("is_outlier_suggestion", False)
@@ -506,7 +509,8 @@ async def get_results(session_id: str, user_id: int = Depends(get_current_user))
                     "total_clusters": total_clusters,
                     "total_images": total_images,
                     "total_outliers": total_outliers,
-                    "images_in_clusters": total_images_in_clusters
+                    "images_in_clusters": total_images_in_clusters,
+                    "finalized_clusters": sum(1 for c in clusters_list if c["is_finalized"])
                 }
             }
 
@@ -720,13 +724,13 @@ async def get_feedback(session_id: str, user_id: int = Depends(get_current_user)
 def _session_feedback_rows(cur, session_id):
     """Every cluster_feedback row of the session, oldest first, as the API returns them."""
     cur.execute("""
-        SELECT iteration, image_id, medoid_id, is_correct
+        SELECT iteration, image_id, medoid_id, is_correct, source
         FROM cluster_feedback
         WHERE session_id = %s
         ORDER BY iteration, id
     """, (session_id,))
     return [
-        {"iteration": row[0], "image_id": row[1], "medoid_id": row[2], "is_correct": row[3]}
+        {"iteration": row[0], "image_id": row[1], "medoid_id": row[2], "is_correct": row[3], "source": row[4]}
         for row in cur.fetchall()
     ]
 
@@ -1421,6 +1425,14 @@ def _ml_components(cur, session_id):
     return {image_id: idx for idx, comp in enumerate(nx.connected_components(graph)) for image_id in comp}
 
 
+def _finalized_labels(cur, session_id):
+    """{cluster_label: gender} for the session's finalised cluster numbers (finalized_clusters). A row
+    whose number a later iteration retired stays in the table; readers intersect with the iteration
+    they work on, so it is inert."""
+    cur.execute("SELECT cluster_label, gender FROM finalized_clusters WHERE session_id = %s", (session_id,))
+    return dict(cur.fetchall())
+
+
 def _representatives(cur, session_id, iteration):
     """Visual representative of every cluster of `iteration`: the user's choice
     (cluster_representatives) while it is a regular member of that cluster number and in the
@@ -1494,6 +1506,18 @@ async def save_feedback(
 
             cur.execute("SELECT MAX(iteration) FROM cluster_assignments WHERE session_id = %s", (request.session_id,))
             iteration = cur.fetchone()[0] or 0
+            # A finalised cluster takes no more answers: its members are locked (POST /finalize-cluster).
+            finalized = _finalized_labels(cur, request.session_id)
+            if finalized and request.feedback:
+                cur.execute("""
+                    SELECT cluster_label FROM cluster_assignments
+                    WHERE session_id = %s AND iteration = %s AND is_medoid = TRUE
+                      AND cluster_label = ANY(%s) AND image_id = ANY(%s)
+                    LIMIT 1
+                """, (request.session_id, iteration, list(finalized), [f.medoid_id for f in request.feedback]))
+                hit = cur.fetchone()
+                if hit:
+                    raise HTTPException(status_code=400, detail=f"Cluster {hit[0]} is finalised and takes no more answers")
             save_cluster_feedback(cur, request.session_id, iteration, request.feedback)
             rows = _session_feedback_rows(cur, request.session_id)
         conn.commit()
@@ -1587,6 +1611,119 @@ async def set_cluster_representative(
         conn.close()
 
 
+class FinalizeClusterRequest(BaseModel):
+    session_id: str
+    cluster_label: int
+    finalized: bool          # true = finalise, false = undo
+
+
+@router.post("/finalize-cluster")
+async def finalize_cluster(
+    request: FinalizeClusterRequest,
+    user_id: int = Depends(get_current_user)
+):
+    """Finalise a cluster of the latest iteration or undo that.
+
+    Finalise: one cluster_feedback must-link row (source = 'finalize') per regular member that has no
+    row for the pair yet, against the current medoid, stamped with the current iteration; plus the
+    finalized_clusters row. Refused while a member holds a 'no' against the medoid: a recluster has to
+    apply it first. Undo: the 'finalize' rows of the cluster's current members and the
+    finalized_clusters row are deleted; user and merge rows stay.
+    Returns the session's finalised clusters and its feedback rows, for the page to mirror."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT clustering_mode FROM reid_sessions WHERE id = %s AND user_id = %s",
+                (request.session_id, user_id)
+            )
+            session = cur.fetchone()
+            if not session:
+                raise HTTPException(status_code=403, detail="Access denied")
+            if not session[0]:
+                raise HTTPException(status_code=400, detail="Session is not in clustering mode")
+
+            cur.execute("SELECT MAX(iteration) FROM cluster_assignments WHERE session_id = %s", (request.session_id,))
+            iteration = cur.fetchone()[0]
+            if iteration is None:
+                raise HTTPException(status_code=404, detail="No clustering results found")
+
+            if request.finalized:
+                cur.execute("""
+                    SELECT image_id FROM cluster_assignments
+                    WHERE session_id = %s AND iteration = %s AND cluster_label = %s AND is_medoid = TRUE
+                """, (request.session_id, iteration, request.cluster_label))
+                row = cur.fetchone()
+                if not row:
+                    raise HTTPException(status_code=404, detail=f"Cluster {request.cluster_label} not found")
+                medoid_id = row[0]
+                # A 'no' between the medoid and a current member, not yet applied by a recluster
+                cur.execute("""
+                    SELECT COUNT(*) FROM cluster_feedback f
+                    JOIN cluster_assignments ca
+                      ON ca.session_id = f.session_id AND ca.iteration = %s AND ca.cluster_label = %s
+                     AND NOT COALESCE(ca.is_outlier_suggestion, FALSE)
+                     AND ca.image_id = CASE WHEN f.medoid_id = %s THEN f.image_id ELSE f.medoid_id END
+                    WHERE f.session_id = %s AND f.is_correct = FALSE AND %s IN (f.image_id, f.medoid_id)
+                """, (iteration, request.cluster_label, medoid_id, request.session_id, medoid_id))
+                if cur.fetchone()[0]:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="A member of this cluster still has a 'no' against the representative; recluster first, then finalise"
+                    )
+                cur.execute("""
+                    INSERT INTO finalized_clusters (session_id, cluster_label) VALUES (%s, %s)
+                    ON CONFLICT (session_id, cluster_label) DO NOTHING
+                """, (request.session_id, request.cluster_label))
+                # Lock: a must-link row per member that has no row for the pair yet (either direction)
+                cur.execute("""
+                    INSERT INTO cluster_feedback (session_id, iteration, image_id, medoid_id, is_correct, source)
+                    SELECT ca.session_id, %s, ca.image_id, %s, TRUE, 'finalize'
+                    FROM cluster_assignments ca
+                    WHERE ca.session_id = %s AND ca.iteration = %s AND ca.cluster_label = %s
+                      AND NOT COALESCE(ca.is_outlier_suggestion, FALSE) AND ca.image_id <> %s
+                      AND NOT EXISTS (
+                          SELECT 1 FROM cluster_feedback f
+                          WHERE f.session_id = ca.session_id
+                            AND ((f.image_id = ca.image_id AND f.medoid_id = %s)
+                                 OR (f.image_id = %s AND f.medoid_id = ca.image_id))
+                      )
+                """, (iteration, medoid_id, request.session_id, iteration, request.cluster_label,
+                      medoid_id, medoid_id, medoid_id))
+                logger.info(f"Finalised cluster {request.cluster_label} of session {request.session_id}: "
+                            f"{cur.rowcount} lock rows written")
+            else:
+                cur.execute("""
+                    DELETE FROM cluster_feedback
+                    WHERE session_id = %s AND source = 'finalize'
+                      AND image_id IN (
+                          SELECT image_id FROM cluster_assignments
+                          WHERE session_id = %s AND iteration = %s AND cluster_label = %s
+                            AND NOT COALESCE(is_outlier_suggestion, FALSE))
+                """, (request.session_id, request.session_id, iteration, request.cluster_label))
+                logger.info(f"Un-finalised cluster {request.cluster_label} of session {request.session_id}: "
+                            f"{cur.rowcount} lock rows deleted")
+                cur.execute(
+                    "DELETE FROM finalized_clusters WHERE session_id = %s AND cluster_label = %s",
+                    (request.session_id, request.cluster_label)
+                )
+            conn.commit()
+            finalized = _finalized_labels(cur, request.session_id)
+            rows = _session_feedback_rows(cur, request.session_id)
+        return {
+            "finalized": [{"cluster_label": label, "gender": gender} for label, gender in sorted(finalized.items())],
+            "feedback": rows
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Finalising cluster failed: {e}", exc_info=True)
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+
 @router.post("/refine-clustering")
 async def refine_clustering(
     request: ClusterFeedbackRequest,
@@ -1628,7 +1765,7 @@ async def refine_clustering(
 
             # Get all feedback for this session (cumulative)
             cur.execute("""
-                SELECT image_id, medoid_id, is_correct
+                SELECT image_id, medoid_id, is_correct, source
                 FROM cluster_feedback
                 WHERE session_id = %s
                 ORDER BY iteration, id
@@ -1653,7 +1790,8 @@ async def refine_clustering(
 
             logger.info(f"ID to Index mapping: {len(id_to_idx)} images")
 
-            for img_id, medoid_id, is_correct in all_feedback:
+            n_lock = 0   # must-links written by POST /finalize-cluster, logged as one count below
+            for img_id, medoid_id, is_correct, source in all_feedback:
                 if img_id not in id_to_idx or medoid_id not in id_to_idx:
                     logger.warning(f"Skipping feedback: img_id={img_id} or medoid_id={medoid_id} not in mapping")
                     continue
@@ -1661,7 +1799,10 @@ async def refine_clustering(
                 img_idx = id_to_idx[img_id]
                 medoid_idx = id_to_idx[medoid_id]
 
-                if is_correct:
+                if is_correct and source == 'finalize':
+                    ml_pairs.append((img_idx, medoid_idx))
+                    n_lock += 1
+                elif is_correct:
                     # Must-link: image should be in same cluster as medoid
                     ml_pairs.append((img_idx, medoid_idx))
                     logger.info(f"Added ML pair: image_id={img_id}(idx={img_idx}) <-> medoid_id={medoid_id}(idx={medoid_idx})")
@@ -1669,6 +1810,7 @@ async def refine_clustering(
                     # Cannot-link: image should NOT be in same cluster as medoid
                     cl_pairs.append((img_idx, medoid_idx))
                     logger.info(f"Added CL pair: image_id={img_id}(idx={img_idx}) </> medoid_id={medoid_id}(idx={medoid_idx})")
+            logger.info(f"Added {n_lock} lock ML pairs from finalised clusters")
 
         # Run refinement in background
         logger.info(f"Starting clustering refinement for session {request.session_id}")
