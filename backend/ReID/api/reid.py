@@ -42,6 +42,10 @@ FLANK_LETTER = {"left": "L", "right": "R"}
 # Labels a finalised cluster may carry in finalized_clusters.gender (POST /cluster-gender); NULL = not set
 CLUSTER_GENDERS = ["Male", "Female", "Lactating Female", "Cub", "Unknown"]
 
+# Letter after the cluster number in download names (Tiger_<n>_<G>_<L|R>), from finalized_clusters.gender;
+# no gender (unset, or cluster not finalised) -> no letter
+GENDER_LETTER = {"Male": "M", "Female": "F", "Lactating Female": "L", "Cub": "C", "Unknown": "U"}
+
 # Pipeline will be initialized per session with appropriate model
 
 def run_reid_pipeline_with_model(session_id: str, user_id: int, model_type: str):
@@ -1470,9 +1474,11 @@ def _representatives(cur, session_id, iteration):
 
 
 def _cluster_dir_names(cur, session_id, iteration):
-    """{cluster_label: "Tiger_<n>_L" | "Tiger_<n>_R" | "Tiger_<n>"} for the clusters of `iteration`,
-    the letter being the computed medoid's flank (FLANK_LETTER; none when the flank is NULL).
+    """{cluster_label: "Tiger_<n>[_<G>][_<L|R>]"} for the clusters of `iteration`: G the finalised cluster's
+    gender letter (GENDER_LETTER; none when unset or not finalised), L|R the computed medoid's flank
+    (FLANK_LETTER; none when the flank is NULL).
     Shared by the two image downloads, so folder names and representative file prefixes agree."""
+    genders = _finalized_labels(cur, session_id)
     cur.execute("""
         SELECT ca.cluster_label, ac.flank
         FROM cluster_assignments ca
@@ -1482,8 +1488,8 @@ def _cluster_dir_names(cur, session_id, iteration):
     """, (session_id, iteration))
     names = {}
     for label, flank in cur.fetchall():
-        letter = FLANK_LETTER.get(flank)
-        names[label] = f"Tiger_{label}_{letter}" if letter else f"Tiger_{label}"
+        parts = [f"Tiger_{label}", GENDER_LETTER.get(genders.get(label)), FLANK_LETTER.get(flank)]
+        names[label] = "_".join(p for p in parts if p)
     return names
 
 
@@ -2457,9 +2463,9 @@ async def download_clustering_images(
     Download clustering results as ZIP with original images organized by cluster directories.
 
     Structure:
-    - Tiger_<n>_L/ or Tiger_<n>_R/ per finalised cluster, the letter being the medoid's flank (plain
-      Tiger_<n>/ when it has none, e.g. non-tiger species); the same folders for the other clusters,
-      nested under Nonfinalized/
+    - Tiger_<n>_<G>_<L|R>/ per finalised cluster: G the gender letter (M F L C U, omitted when unset),
+      L|R the medoid's flank (omitted when it has none, e.g. non-tiger species); the same naming for
+      the other clusters, nested under Nonfinalized/ (never a gender letter there)
     - Unknowns/ for outliers, No_detection/ for uploads without an animal
     - manifest.json with metadata
 
@@ -2521,8 +2527,8 @@ async def download_clustering_images(
             clusters[cluster_label].append((image_path, image_id))
 
         def archive_dir(cluster_label):
-            """Folder of a cluster inside the zip: Unknowns for outliers; Tiger_<n>_<L|R> at the root for a
-            finalised cluster, the same name under Nonfinalized/ otherwise."""
+            """Folder of a cluster inside the zip: Unknowns for outliers; Tiger_<n>_<G>_<L|R> at the root for a
+            finalised cluster, the same naming under Nonfinalized/ otherwise."""
             if cluster_label == -1:
                 return "Unknowns"
             name = dir_names.get(cluster_label, f"Tiger_{cluster_label}")
@@ -2688,8 +2694,8 @@ async def download_representatives(
     user_id: int = Depends(get_current_user)
 ):
     """One original photo per finalised cluster, the representative, in a flat zip named
-    Tiger_<cluster>_<L|R>_<file> (the letter is the medoid's flank, as in the images zip; omitted when the
-    cluster has none). Clusters not finalised are not included."""
+    Tiger_<cluster>_<G>_<L|R>_<file> (G the gender letter, L|R the medoid's flank, each omitted when absent;
+    the same prefix as the images zip's folder). Clusters not finalised are not included."""
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
