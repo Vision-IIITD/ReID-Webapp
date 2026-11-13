@@ -315,6 +315,10 @@ const Collage = () => {
   // One original photo per cluster (the representative), flat zip, Tiger_<cluster>_<L|R>_<file> (letter: medoid flank)
   const handleDownloadRepresentatives = async () => {
     if (blockIfFeedbackPending()) return;
+    if ((clusterSummary?.finalized_clusters ?? 0) === 0) {
+      alert('No finalised clusters yet. Finalise a cluster (tick on its representative) first.');
+      return;
+    }
     try {
       setIsDownloadingRepresentatives(true);
       const endpoint = `${API_BASE_URL}/reid/download-representatives/${sessionId}?iteration=${currentIteration}`;
@@ -1096,7 +1100,7 @@ const Collage = () => {
               className="download-images-button"
               onClick={handleDownloadImages}
               disabled={isDownloadingImages}
-              title="Download all images organized by cluster folders"
+              title="Download all images by cluster folder: finalised clusters at the root, the rest under Nonfinalized/"
             >
               {isDownloadingImages ? (
                 <>
@@ -1113,7 +1117,7 @@ const Collage = () => {
               className="download-images-button"
               onClick={handleDownloadRepresentatives}
               disabled={isDownloadingRepresentatives}
-              title="Download one original photo per cluster (the representative)"
+              title="Download one original photo per finalised cluster (the representative)"
             >
               {isDownloadingRepresentatives ? (
                 <>

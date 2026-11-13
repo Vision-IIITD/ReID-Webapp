@@ -2388,6 +2388,7 @@ async def download_clustering_results(
             rows = cur.fetchall()
             confirmed = confirmed_suggestions(cur, session_id, iteration)
             no_detection = _no_detection_images(cur, session_id)   # original paths, never clustered
+            finalized = _finalized_labels(cur, session_id)        # {label: gender}; is_finalized / gender per cluster
 
             # Group by cluster
             clusters = {}
@@ -2401,6 +2402,8 @@ async def download_clustering_results(
                     if cluster_label not in clusters:
                         clusters[cluster_label] = {
                             "cluster_id": cluster_label,
+                            "is_finalized": cluster_label in finalized,
+                            "gender": finalized.get(cluster_label),
                             "medoid": None,
                             "images": []
                         }
@@ -2421,6 +2424,7 @@ async def download_clustering_results(
                 "timestamp": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 "total_images": len(rows),
                 "num_clusters": len(clusters),
+                "num_finalized_clusters": sum(1 for c in clusters.values() if c["is_finalized"]),
                 "num_outliers": len(outliers),
                 "num_no_detection": len(no_detection),
                 "clusters": list(clusters.values()),
@@ -2453,8 +2457,9 @@ async def download_clustering_images(
     Download clustering results as ZIP with original images organized by cluster directories.
 
     Structure:
-    - Tiger_<n>_L/ or Tiger_<n>_R/ per cluster, the letter being the medoid's flank (plain Tiger_<n>/
-      when it has none, e.g. non-tiger species)
+    - Tiger_<n>_L/ or Tiger_<n>_R/ per finalised cluster, the letter being the medoid's flank (plain
+      Tiger_<n>/ when it has none, e.g. non-tiger species); the same folders for the other clusters,
+      nested under Nonfinalized/
     - Unknowns/ for outliers, No_detection/ for uploads without an animal
     - manifest.json with metadata
 
@@ -2501,6 +2506,7 @@ async def download_clustering_images(
             confirmed = confirmed_suggestions(cur, session_id, iteration)
             no_detection = _no_detection_images(cur, session_id)
             dir_names = _cluster_dir_names(cur, session_id, iteration)   # Tiger_<n>_L / _R by medoid flank
+            finalized = _finalized_labels(cur, session_id)                # finalised at the root, the rest under Nonfinalized/
 
             if not rows:
                 raise HTTPException(status_code=404, detail="No images found in clustering results")
@@ -2514,13 +2520,21 @@ async def download_clustering_images(
                 clusters[cluster_label] = []
             clusters[cluster_label].append((image_path, image_id))
 
+        def archive_dir(cluster_label):
+            """Folder of a cluster inside the zip: Unknowns for outliers; Tiger_<n>_<L|R> at the root for a
+            finalised cluster, the same name under Nonfinalized/ otherwise."""
+            if cluster_label == -1:
+                return "Unknowns"
+            name = dir_names.get(cluster_label, f"Tiger_{cluster_label}")
+            return name if cluster_label in finalized else f"Nonfinalized/{name}"
+
         # Calculate total file size for Content-Length header
         session_dir = os.path.join(UPLOAD_DIR, "reid", session_id)
         total_size = 0
         file_list = []  # [(archive_path, full_path, file_size), ...]
 
         for cluster_label, images in clusters.items():
-            dir_name = "Unknowns" if cluster_label == -1 else dir_names.get(cluster_label, f"Tiger_{cluster_label}")
+            dir_name = archive_dir(cluster_label)
 
             for image_path, image_id in images:
                 full_path = os.path.join(session_dir, image_path)
@@ -2553,12 +2567,17 @@ async def download_clustering_images(
             "generated_at": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             "total_images": len(file_list),          # every file in the zip, No_detection included
             "no_detection_images": len(no_detection),
-            "clusters": {}
+            "finalized_clusters": sum(1 for label in clusters if label != -1 and label in finalized),
+            "nonfinalized_clusters": sum(1 for label in clusters if label != -1 and label not in finalized),
+            "genders": {},     # finalised folder -> gender label (null when not set)
+            "clusters": {}     # folder -> number of images (Nonfinalized/... for clusters not finalised)
         }
 
         for cluster_label, images in clusters.items():
-            dir_name = "Unknowns" if cluster_label == -1 else dir_names.get(cluster_label, f"Tiger_{cluster_label}")
+            dir_name = archive_dir(cluster_label)
             manifest["clusters"][dir_name] = len(images)
+            if cluster_label != -1 and cluster_label in finalized:
+                manifest["genders"][dir_name] = finalized[cluster_label]
 
         manifest_json = json.dumps(manifest, indent=2)
         manifest_size = len(manifest_json.encode('utf-8'))
@@ -2668,8 +2687,9 @@ async def download_representatives(
     iteration: Optional[int] = None,
     user_id: int = Depends(get_current_user)
 ):
-    """One original photo per cluster, the representative, in a flat zip named Tiger_<cluster>_<L|R>_<file>
-    (the letter is the medoid's flank, as in the images zip; omitted when the cluster has none)."""
+    """One original photo per finalised cluster, the representative, in a flat zip named
+    Tiger_<cluster>_<L|R>_<file> (the letter is the medoid's flank, as in the images zip; omitted when the
+    cluster has none). Clusters not finalised are not included."""
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -2692,10 +2712,11 @@ async def download_representatives(
             if iteration is None:
                 raise HTTPException(status_code=404, detail="No clustering results found")
 
-            # One row per cluster: the user's chosen representative while valid, else the medoid
+            # One row per finalised cluster: the user's chosen representative while valid, else the medoid
             reps, _ = _representatives(cur, session_id, iteration)
             dir_names = _cluster_dir_names(cur, session_id, iteration)   # Tiger_<n>_L / _R by medoid flank
-            shown = {label: r["shown"] for label, r in reps.items()}
+            finalized = _finalized_labels(cur, session_id)
+            shown = {label: r["shown"] for label, r in reps.items() if label in finalized}
             path_of = {}
             if shown:
                 cur.execute("SELECT id, image_path FROM uploaded_images WHERE id = ANY(%s)",
@@ -2704,7 +2725,7 @@ async def download_representatives(
             rows = [(label, path_of[image_id]) for label, image_id in sorted(shown.items()) if image_id in path_of]
 
         if not rows:
-            raise HTTPException(status_code=404, detail="No representatives found")
+            raise HTTPException(status_code=404, detail="No finalised clusters; finalise a cluster first")
 
         session_dir = os.path.join(UPLOAD_DIR, "reid", session_id)
         zip_buffer = io.BytesIO()
