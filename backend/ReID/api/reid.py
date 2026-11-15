@@ -1353,7 +1353,7 @@ class ClusterFeedbackRequest(BaseModel):
     feedback: List[ClusterFeedbackItem] = []   # empty for /refine-clustering, which reads stored rows
 
 
-def save_cluster_feedback(cur, session_id, iteration, items):
+def save_cluster_feedback(cur, session_id, iteration, items, source='user'):
     """Store answers given while `iteration` is on screen. Only two things are ever deleted:
 
     1. The earlier answer for the same two images, whichever way round and whichever iteration it was
@@ -1363,6 +1363,9 @@ def save_cluster_feedback(cur, session_id, iteration, items):
        latest "yes" wins. "No" rows are never touched, nor are rows from earlier iterations.
 
     Cluster members therefore never lose feedback: ML = always together, CL = never together.
+
+    `source` is stored on every row written: 'user' for answers given on the page, 'merge' for the
+    representative must-links POST /merge-clusters writes (lock rows use 'finalize', written elsewhere).
     """
     for item in items:
         x, y = item.image_id, item.medoid_id
@@ -1372,9 +1375,9 @@ def save_cluster_feedback(cur, session_id, iteration, items):
               AND ((image_id = %s AND medoid_id = %s) OR (image_id = %s AND medoid_id = %s))
         """, (session_id, x, y, y, x))
         cur.execute("""
-            INSERT INTO cluster_feedback (session_id, iteration, image_id, medoid_id, is_correct)
-            VALUES (%s, %s, %s, %s, %s)
-        """, (session_id, iteration, x, y, item.is_correct))
+            INSERT INTO cluster_feedback (session_id, iteration, image_id, medoid_id, is_correct, source)
+            VALUES (%s, %s, %s, %s, %s, %s)
+        """, (session_id, iteration, x, y, item.is_correct, source))
 
         if not item.is_correct:
             continue
@@ -1845,7 +1848,7 @@ async def refine_clustering(
 
             logger.info(f"ID to Index mapping: {len(id_to_idx)} images")
 
-            n_lock = 0   # must-links written by POST /finalize-cluster, logged as one count below
+            n_lock = 0   # must-links written by finalising or merging (source 'finalize' / 'merge'), one count below
             for img_id, medoid_id, is_correct, source in all_feedback:
                 if img_id not in id_to_idx or medoid_id not in id_to_idx:
                     logger.warning(f"Skipping feedback: img_id={img_id} or medoid_id={medoid_id} not in mapping")
@@ -1854,7 +1857,7 @@ async def refine_clustering(
                 img_idx = id_to_idx[img_id]
                 medoid_idx = id_to_idx[medoid_id]
 
-                if is_correct and source == 'finalize':
+                if is_correct and source in ('finalize', 'merge'):
                     ml_pairs.append((img_idx, medoid_idx))
                     n_lock += 1
                 elif is_correct:
@@ -1865,7 +1868,7 @@ async def refine_clustering(
                     # Cannot-link: image should NOT be in same cluster as medoid
                     cl_pairs.append((img_idx, medoid_idx))
                     logger.info(f"Added CL pair: image_id={img_id}(idx={img_idx}) </> medoid_id={medoid_id}(idx={medoid_idx})")
-            logger.info(f"Added {n_lock} lock ML pairs from finalised clusters")
+            logger.info(f"Added {n_lock} ML pairs from finalised clusters and merges")
 
         # Run refinement in background
         logger.info(f"Starting clustering refinement for session {request.session_id}")
@@ -1958,23 +1961,24 @@ def _run_clustering_refinement(session_id: str, iteration: int, ml_pairs: List, 
             conn.close()
 
 
-class MergeClusterRequest(BaseModel):
+class MergeClustersRequest(BaseModel):
     session_id: str
-    cluster_id_1: int
-    cluster_id_2: int
-    iteration: int
+    cluster_ids: List[int]     # finalised cluster numbers of the latest iteration, source first, at least two
 
 
 @router.post("/merge-clusters")
 async def merge_clusters(
-    request: MergeClusterRequest,
+    request: MergeClustersRequest,
     user_id: int = Depends(get_current_user)
 ):
-    """Merge two clusters by adding ML constraints between medoids and unconstrained members"""
+    """Merge finalised clusters: one must-link row (source 'merge') between the computed medoids of
+    every pair of the selection, applied by the next recluster. Refused when a cannot-link row would
+    sit inside one must-link component once those rows exist; the check walks the session's whole
+    must-link graph, so a merge confirmed earlier this round counts. Genders that differ across the
+    selection are cleared, so the merged cluster asks for one. The iteration is the server's latest."""
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            # Verify ownership and clustering mode
             cur.execute(
                 "SELECT id, clustering_mode FROM reid_sessions WHERE id = %s AND user_id = %s",
                 (request.session_id, user_id)
@@ -1985,138 +1989,124 @@ async def merge_clusters(
             if not session[1]:
                 raise HTTPException(status_code=400, detail="Session is not in clustering mode")
 
-            # 1. Get members of both clusters
+            labels = list(dict.fromkeys(request.cluster_ids))   # order kept, duplicates dropped
+            if len(labels) < 2:
+                raise HTTPException(status_code=400, detail="Select at least two clusters to merge")
+
+            cur.execute("SELECT MAX(iteration) FROM cluster_assignments WHERE session_id = %s", (request.session_id,))
+            iteration = cur.fetchone()[0]
+            if iteration is None:
+                raise HTTPException(status_code=404, detail="No clustering results found")
+
+            finalized = _finalized_labels(cur, request.session_id)
+            not_final = [label for label in labels if label not in finalized]
+            if not_final:
+                raise HTTPException(status_code=400,
+                                    detail=f"Only finalised clusters can be merged; not finalised: {not_final}")
+
+            # Medoid and flank of every selected cluster in the latest iteration
             cur.execute("""
-                SELECT image_id FROM cluster_assignments
-                WHERE session_id = %s AND iteration = %s AND cluster_label = %s
-            """, (request.session_id, request.iteration, request.cluster_id_1))
-            cluster_1_members = [row[0] for row in cur.fetchall()]
+                SELECT ca.cluster_label, ca.image_id, ac.flank
+                FROM cluster_assignments ca
+                JOIN animal_crops ac ON ac.uploaded_image_id = ca.image_id
+                WHERE ca.session_id = %s AND ca.iteration = %s AND ca.is_medoid = TRUE
+                  AND ca.cluster_label = ANY(%s) AND ac.detection_confidence > 0
+            """, (request.session_id, iteration, labels))
+            medoid_of, flank_of = {}, {}
+            for label, image_id, flank in cur.fetchall():
+                medoid_of[label] = image_id
+                flank_of[label] = flank
+            missing = [label for label in labels if label not in medoid_of]
+            if missing:
+                raise HTTPException(status_code=400,
+                                    detail=f"Clusters {missing} are not in the latest iteration; reload the page")
+            if len({flank_of[label] for label in labels if flank_of[label]}) > 1:
+                raise HTTPException(status_code=400, detail="Cannot merge clusters of different flanks")
 
+            # Proposed must-links: every pair of medoids
+            medoids = [medoid_of[label] for label in labels]
+            proposed = [(a, b) for i, a in enumerate(medoids) for b in medoids[i + 1:]]
+
+            # Cannot-link check over must-link components: the session's ML rows (every source) plus the
+            # proposed edges. A CL row with both ends in one component makes the constraints inconsistent
+            # (the next recluster would hit the assert in constrained_clustering and change nothing).
+            cur.execute("SELECT image_id, medoid_id, is_correct FROM cluster_feedback WHERE session_id = %s",
+                        (request.session_id,))
+            feedback_rows = cur.fetchall()
+            base = nx.Graph()
+            base.add_edges_from((a, b) for a, b, ok in feedback_rows if ok)
+            base_component = {n: i for i, comp in enumerate(nx.connected_components(base)) for n in comp}
+            graph = base.copy()
+            graph.add_edges_from(proposed)
+            component = {n: i for i, comp in enumerate(nx.connected_components(graph)) for n in comp}
+
+            # Cluster of every image in the latest iteration (for the message), and which selected
+            # clusters sit in each component (to name the merge pair at fault)
             cur.execute("""
-                SELECT image_id FROM cluster_assignments
-                WHERE session_id = %s AND iteration = %s AND cluster_label = %s
-            """, (request.session_id, request.iteration, request.cluster_id_2))
-            cluster_2_members = [row[0] for row in cur.fetchall()]
+                SELECT image_id, cluster_label FROM cluster_assignments
+                WHERE session_id = %s AND iteration = %s AND NOT COALESCE(is_outlier_suggestion, FALSE)
+            """, (request.session_id, iteration))
+            label_of = dict(cur.fetchall())
+            selected_in = {}
+            for label in labels:
+                selected_in.setdefault(component.get(medoid_of[label]), []).append(label)
 
-            if not cluster_1_members or not cluster_2_members:
-                raise HTTPException(status_code=400, detail="One or both clusters not found")
+            def where(image_id):
+                label = label_of.get(image_id, -1)
+                return f"cluster {label}" if label >= 0 else "an outlier"
 
-            logger.info(f"Merge request: Cluster {request.cluster_id_1} ({len(cluster_1_members)} members) with Cluster {request.cluster_id_2} ({len(cluster_2_members)} members)")
-
-            # 2. Get all CL constraints for this session
-            cur.execute("""
-                SELECT image_id, medoid_id FROM cluster_feedback
-                WHERE session_id = %s AND is_correct = false
-            """, (request.session_id,))
-            cl_constraints = set()
-            for img_id, medoid_id in cur.fetchall():
-                # Add both directions for easier checking
-                cl_constraints.add((img_id, medoid_id))
-                cl_constraints.add((medoid_id, img_id))
-
-            logger.info(f"Found {len(cl_constraints) // 2} CL constraints for session")
-
-            # 3. Check for conflicts between the two clusters
-            conflicts_found = []
-            for img1 in cluster_1_members:
-                for img2 in cluster_2_members:
-                    if (img1, img2) in cl_constraints:
-                        conflicts_found.append((img1, img2))
-                        logger.warning(f"CL conflict found: image {img1} (cluster {request.cluster_id_1}) <-> image {img2} (cluster {request.cluster_id_2})")
-
-            if conflicts_found:
+            conflicts = []
+            for a, b, ok in feedback_rows:
+                if ok or component.get(a) is None or component.get(a) != component.get(b):
+                    continue
+                la, lb = label_of.get(a, -1), label_of.get(b, -1)
+                pre_existing = base_component.get(a) is not None and base_component.get(a) == base_component.get(b)
+                via = sorted(set(label for label in selected_in.get(component[a], []) if label not in (la, lb)))
+                text = f"{where(a)} and {where(b)} (images {a} and {b} marked different"
+                if pre_existing:
+                    text += "; already in conflict before this merge"
+                elif via:
+                    text += f"; both would join through cluster(s) {via}"
+                text += ")"
+                conflicts.append({"image_id": a, "other_image_id": b, "cluster": la, "other_cluster": lb,
+                                  "pre_existing": pre_existing, "message": text})
+            if conflicts:
+                logger.warning(f"Merge of clusters {labels} refused: {len(conflicts)} cannot-link conflict(s)")
                 return {
                     "success": False,
-                    "message": f"Cannot merge clusters: {len(conflicts_found)} CL constraint(s) exist between images in the two clusters. These images have been marked as different individuals.",
-                    "conflicts": len(conflicts_found)
+                    "message": "Cannot merge: " + "; ".join(c["message"] for c in conflicts),
+                    "conflicts": conflicts
                 }
 
-            # 4. Get medoids of both clusters
-            cur.execute("""
-                SELECT image_id FROM cluster_assignments
-                WHERE session_id = %s AND iteration = %s AND cluster_label = %s AND is_medoid = true
-            """, (request.session_id, request.iteration, request.cluster_id_1))
-            medoid_1_row = cur.fetchone()
-            if not medoid_1_row:
-                raise HTTPException(status_code=400, detail=f"Medoid not found for cluster {request.cluster_id_1}")
-            medoid_1 = medoid_1_row[0]
+            # Genders: when the set ones disagree, clear them all so the merged cluster asks for one
+            genders = sorted({finalized[label] for label in labels if finalized.get(label)})
+            gender_cleared = None
+            if len(genders) > 1:
+                cur.execute(
+                    "UPDATE finalized_clusters SET gender = NULL WHERE session_id = %s AND cluster_label = ANY(%s)",
+                    (request.session_id, labels)
+                )
+                gender_cleared = genders
 
-            cur.execute("""
-                SELECT image_id FROM cluster_assignments
-                WHERE session_id = %s AND iteration = %s AND cluster_label = %s AND is_medoid = true
-            """, (request.session_id, request.iteration, request.cluster_id_2))
-            medoid_2_row = cur.fetchone()
-            if not medoid_2_row:
-                raise HTTPException(status_code=400, detail=f"Medoid not found for cluster {request.cluster_id_2}")
-            medoid_2 = medoid_2_row[0]
-
-            logger.info(f"Medoids: Cluster {request.cluster_id_1} -> image_id={medoid_1}, Cluster {request.cluster_id_2} -> image_id={medoid_2}")
-
-            # 5. Get unconstrained members (images without feedback with their medoid)
-            # Exclude outlier suggestions - we don't want to force them to stay in the cluster
-            cur.execute("""
-                SELECT image_id FROM cluster_assignments
-                WHERE session_id = %s AND iteration = %s AND cluster_label = %s AND is_medoid = false
-                  AND is_outlier_suggestion = false
-                  AND image_id NOT IN (
-                    SELECT image_id FROM cluster_feedback
-                    WHERE session_id = %s AND medoid_id = %s
-                  )
-            """, (request.session_id, request.iteration, request.cluster_id_1, request.session_id, medoid_1))
-            unconstrained_1 = [row[0] for row in cur.fetchall()]
-
-            cur.execute("""
-                SELECT image_id FROM cluster_assignments
-                WHERE session_id = %s AND iteration = %s AND cluster_label = %s AND is_medoid = false
-                  AND is_outlier_suggestion = false
-                  AND image_id NOT IN (
-                    SELECT image_id FROM cluster_feedback
-                    WHERE session_id = %s AND medoid_id = %s
-                  )
-            """, (request.session_id, request.iteration, request.cluster_id_2, request.session_id, medoid_2))
-            unconstrained_2 = [row[0] for row in cur.fetchall()]
-
-            logger.info(f"Unconstrained members: Cluster {request.cluster_id_1} has {len(unconstrained_1)}, Cluster {request.cluster_id_2} has {len(unconstrained_2)}")
-
-            # 6. Add ML constraints
-            constraints_added = 0
-
-            # Between medoids
-            cur.execute("""
-                INSERT INTO cluster_feedback (session_id, iteration, image_id, medoid_id, is_correct)
-                VALUES (%s, %s, %s, %s, %s)
-            """, (request.session_id, request.iteration, medoid_1, medoid_2, True))
-            constraints_added += 1
-            logger.info(f"Added ML constraint: medoid {medoid_1} <-> medoid {medoid_2}")
-
-            # Between medoid_1 and its unconstrained members
-            for img_id in unconstrained_1:
-                cur.execute("""
-                    INSERT INTO cluster_feedback (session_id, iteration, image_id, medoid_id, is_correct)
-                    VALUES (%s, %s, %s, %s, %s)
-                """, (request.session_id, request.iteration, img_id, medoid_1, True))
-                constraints_added += 1
-                logger.info(f"Added ML constraint: image {img_id} <-> medoid {medoid_1} (cluster {request.cluster_id_1})")
-
-            # Between medoid_2 and its unconstrained members
-            for img_id in unconstrained_2:
-                cur.execute("""
-                    INSERT INTO cluster_feedback (session_id, iteration, image_id, medoid_id, is_correct)
-                    VALUES (%s, %s, %s, %s, %s)
-                """, (request.session_id, request.iteration, img_id, medoid_2, True))
-                constraints_added += 1
-                logger.info(f"Added ML constraint: image {img_id} <-> medoid {medoid_2} (cluster {request.cluster_id_2})")
-
+            items = [ClusterFeedbackItem(image_id=a, medoid_id=b, is_correct=True) for a, b in proposed]
+            save_cluster_feedback(cur, request.session_id, iteration, items, source='merge')
             conn.commit()
+            rows = _session_feedback_rows(cur, request.session_id)
 
-            logger.info(f"Successfully prepared clusters {request.cluster_id_1} and {request.cluster_id_2} for merge. Added {constraints_added} ML constraints.")
-
+            logger.info(f"Merge of clusters {labels} prepared: {len(proposed)} must-link rows (source 'merge'), "
+                        f"iteration {iteration}" + (f", genders cleared {genders}" if gender_cleared else ""))
+            message = (f"Clusters {labels} will be merged on the next recluster "
+                       f"({len(proposed)} must-links between their representatives written).")
+            if gender_cleared:
+                message += (f" Their genders differed ({', '.join(genders)}) and were cleared; "
+                            f"pick the merged cluster's gender after reclustering.")
             return {
                 "success": True,
-                "message": f"Clusters {request.cluster_id_1} and {request.cluster_id_2} prepared for merge. Added {constraints_added} ML constraints. Click 'Re-cluster with Feedback' to complete the merge.",
-                "constraints_added": constraints_added,
-                "cluster_1_size": len(cluster_1_members),
-                "cluster_2_size": len(cluster_2_members)
+                "message": message,
+                "merged": labels,
+                "rows_written": len(proposed),
+                "gender_cleared": gender_cleared,
+                "feedback": rows
             }
 
     except HTTPException:
@@ -2140,7 +2130,7 @@ async def get_all_cluster_similarities(
     """
     Pre-compute similarities between all cluster medoid pairs.
     Returns a map of cluster_id -> ranked list of other clusters.
-    Used for merge mode to display similar clusters.
+    Used for merge mode to display similar clusters; finalised clusters only (both sides).
     """
     conn = get_db_connection()
     try:
@@ -2210,6 +2200,8 @@ async def get_all_cluster_similarities(
             """, (session_id,))
             id_to_idx = {row[0]: row[1] for row in cur.fetchall()}
 
+            # Merge is for finalised clusters only: every other cluster is left out of the view
+            finalized = _finalized_labels(cur, session_id)
             # Get all medoids with their cluster info
             cur.execute("""
                 SELECT ca.cluster_label, ca.image_id, ac.cropped_image_path, ac.flank
@@ -2224,6 +2216,8 @@ async def get_all_cluster_similarities(
 
             medoids = []
             for cluster_label, image_id, image_path, flank in cur.fetchall():
+                if cluster_label not in finalized:
+                    continue
                 if image_id not in id_to_idx:
                     logger.warning(f"Image {image_id} not in index mapping, skipping")
                     continue

@@ -828,6 +828,15 @@
   color: #7f8c8d;
   word-break: break-all;
 }
+
+/* Merge dialog: the cluster number above each photo */
+.comparison-image .comparison-cluster {
+  flex: none;
+  font-weight: 600;
+  color: #2c3e50;
+  margin-bottom: 4px;
+}
+
 .match-details {
   flex: none;
   padding: 15px;

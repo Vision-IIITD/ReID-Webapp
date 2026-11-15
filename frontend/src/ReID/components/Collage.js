@@ -67,7 +67,7 @@ const Collage = () => {
   const [sourceCluster, setSourceCluster] = useState(null);
   const [allClusterSimilarities, setAllClusterSimilarities] = useState({}); // Pre-computed similarities
   const [mergeTopK, setMergeTopK] = useState(10);
-  const [mergeSelectedTarget, setMergeSelectedTarget] = useState(null);
+  const [mergeTargets, setMergeTargets] = useState({});   // {target cluster_id: representative} chosen under sourceCluster
   const [isLoadingSimilarities, setIsLoadingSimilarities] = useState(false);
 
   useEffect(() => {
@@ -464,6 +464,10 @@ const Collage = () => {
   // Merge clusters handlers
   const handleMergeMode = async () => {
     if (!mergeMode) {
+      if ((clusterSummary?.finalized_clusters ?? 0) < 2) {
+        alert('Merging needs at least two finalised clusters. Finalise them first (tick on the representative).');
+        return;
+      }
       // Entering merge mode - fetch all similarities
       try {
         setIsLoadingSimilarities(true);
@@ -494,7 +498,7 @@ const Collage = () => {
       setMergeMode(false);
       setSourceCluster(null);
       setAllClusterSimilarities({});
-      setMergeSelectedTarget(null);
+      setMergeTargets({});
     }
   };
 
@@ -502,87 +506,88 @@ const Collage = () => {
     setMergeMode(false);
     setSourceCluster(null);
     setAllClusterSimilarities({});
-    setMergeSelectedTarget(null);
+    setMergeTargets({});
   };
 
   const handleSelectSourceCluster = (cluster) => {
     setSourceCluster(cluster);
-    setMergeSelectedTarget(null); // Clear any previous selection
+    setMergeTargets({}); // Clear any previous selection
   };
 
+  // ✓ under a cluster toggles that representative's cluster in the selection. One source row at a time:
+  // while a selection exists under cluster A, ✓ under any other cluster is refused.
   const handleSelectTargetRepresentative = (cluster, representative) => {
-    // Clicking the selected ✓ again undoes it; the same representative under another cluster is a
-    // new selection, not an undo.
-    const sameSelection = sourceCluster?.cluster_id === cluster.cluster_id
-      && mergeSelectedTarget?.image_id === representative.image_id;
-    setSourceCluster(cluster);
-    setMergeSelectedTarget(sameSelection ? null : representative);
+    if (sourceCluster && sourceCluster.cluster_id !== cluster.cluster_id && Object.keys(mergeTargets).length > 0) {
+      alert(`Finish or cancel the selection under Cluster ${sourceCluster.cluster_id} first.`);
+      return;
+    }
+    const next = { ...mergeTargets };
+    if (next[representative.cluster_id]) delete next[representative.cluster_id];
+    else next[representative.cluster_id] = representative;
+    setMergeTargets(next);
+    setSourceCluster(Object.keys(next).length ? cluster : null);
   };
 
   // Merge dialog: Select / Deselect are the grid's ✓ split into two actions (page state, applied by
-  // Confirm, undone by Cancel Merge); nothing is written. Deselect acts only on the selection made
-  // under the cluster on screen, for the representative on screen.
+  // Confirm, undone by Cancel Merge); nothing is written. Same one-source-row rule as the grid.
   const selectMergeTarget = (clusterId, rep) => {
     if (!rep) return;
+    if (sourceCluster && sourceCluster.cluster_id !== clusterId && Object.keys(mergeTargets).length > 0) return;
     setSourceCluster(clusterResults.find(c => c.cluster_id === clusterId));
-    setMergeSelectedTarget(rep);
+    setMergeTargets(prev => ({ ...prev, [rep.cluster_id]: rep }));
   };
   const deselectMergeTarget = (clusterId, rep) => {
-    if (rep && sourceCluster?.cluster_id === clusterId && mergeSelectedTarget?.image_id === rep.image_id) {
-      setMergeSelectedTarget(null);
-    }
+    if (!rep || sourceCluster?.cluster_id !== clusterId || !mergeTargets[rep.cluster_id]) return;
+    const next = { ...mergeTargets };
+    delete next[rep.cluster_id];
+    setMergeTargets(next);
+    if (Object.keys(next).length === 0) setSourceCluster(null);
   };
 
   const handleConfirmMerge = async () => {
-    if (!sourceCluster || !mergeSelectedTarget) return;
-
-    const confirmed = window.confirm(
-      `Merge Cluster ${sourceCluster.cluster_id} with Cluster ${mergeSelectedTarget.cluster_id}?`
-    );
-
-    if (!confirmed) return;
+    const targetIds = Object.keys(mergeTargets).map(Number);
+    if (!sourceCluster || targetIds.length === 0) return;
+    const ids = [sourceCluster.cluster_id, ...targetIds];
+    const genders = new Set(ids.map(id => finalized[id]).filter(Boolean));
+    let text = `Merge Cluster ${sourceCluster.cluster_id} with ${targetIds.map(id => `Cluster ${id}`).join(', ')}?\n\n`
+      + ids.map(id => `Cluster ${id}: ${finalized[id] || 'gender not set'}`).join('\n');
+    if (genders.size > 1) {
+      text += '\n\nTheir genders differ: they will be cleared. Pick the merged cluster\'s gender after reclustering.';
+    }
+    text += '\n\nThis writes must-links between their representatives; "Re-cluster with Feedback" applies them. It cannot be undone afterwards.';
+    if (!window.confirm(text)) return;
 
     try {
       const response = await apiFetch(`${API_BASE_URL}/reid/merge-clusters`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({
-          session_id: sessionId,
-          cluster_id_1: sourceCluster.cluster_id,
-          cluster_id_2: mergeSelectedTarget.cluster_id,
-          iteration: currentIteration
-        })
+        body: JSON.stringify({ session_id: sessionId, cluster_ids: ids })
       });
-
-      const result = await response.json();
-
-      if (result.success) {
-        alert(result.message);
-
-        // Load existing feedback from server to update annotation count
-        try {
-          const feedbackResponse = await apiFetch(`${API_BASE_URL}/reid/cluster-feedback?session_id=${sessionId}`, {
-            credentials: 'include'
-          });
-          if (feedbackResponse.ok) {
-            const feedbackData = await feedbackResponse.json();
-            const feedbackMap = feedbackRowsToMap(feedbackData.feedback);
-            setClusterFeedback(feedbackMap);
-            console.log('Loaded feedback after merge:', Object.keys(feedbackMap).length, 'annotations');
-          }
-        } catch (error) {
-          console.error('Error loading feedback:', error);
-        }
-
-        // Exit merge mode and return to normal clustering view
-        setMergeMode(false);
-        setSourceCluster(null);
-        setAllClusterSimilarities({});
-        setMergeSelectedTarget(null);
-      } else {
-        alert(`Merge failed: ${result.message}`);
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try { detail = (await response.json()).detail || detail; } catch (e) { /* keep status */ }
+        throw new Error(detail);
       }
+      const result = await response.json();
+      if (!result.success) {
+        alert(result.message);          // selection kept, so the user can change it
+        return;
+      }
+      alert(result.message);
+      setClusterFeedback(feedbackRowsToMap(result.feedback));
+      if (result.gender_cleared) {
+        setFinalized(prev => {
+          const next = { ...prev };
+          ids.forEach(id => { if (id in next) next[id] = null; });
+          return next;
+        });
+      }
+      // Exit merge mode and return to normal clustering view
+      setMergeMode(false);
+      setSourceCluster(null);
+      setAllClusterSimilarities({});
+      setMergeTargets({});
     } catch (error) {
       console.error("Error merging clusters:", error);
       alert(`Error: ${error.message}`);
@@ -963,7 +968,7 @@ const Collage = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showDialog, selectedMatch, clusterResults, clusterFeedback, mergeMode, allClusterSimilarities, mergeSelectedTarget, sourceCluster, finalized]);   // eslint-disable-line react-hooks/exhaustive-deps
+  }, [showDialog, selectedMatch, clusterResults, clusterFeedback, mergeMode, allClusterSimilarities, mergeTargets, sourceCluster, finalized]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Images the reviewer rejected (CL) in the previous iteration, highlighted in purple wherever they
   // now sit, so a moved image is recognisable. Rows keep the iteration they were given in.
@@ -1159,7 +1164,7 @@ const Collage = () => {
           ) : (
             /* Normal clustering layout but showing similar representatives instead of member images */
             <div className="clustering-content">
-              {clusterResults.map((cluster) => {
+              {clusterResults.filter(c => c.cluster_id in finalized).map((cluster) => {
                 const representativeImage = representativeOf(cluster);
                 const similarClusters = mergeCandidates(cluster);
 
@@ -1206,14 +1211,18 @@ const Collage = () => {
                               // The same representative can be listed under several clusters; only the
                               // instance under the source cluster is the selection.
                               const isSelected = sourceCluster?.cluster_id === cluster.cluster_id
-                                && mergeSelectedTarget?.image_id === rep.image_id;
+                                && !!mergeTargets[rep.cluster_id];
+                              const otherRowActive = !!sourceCluster && sourceCluster.cluster_id !== cluster.cluster_id
+                                && Object.keys(mergeTargets).length > 0;
 
                               return (
                                 <div key={rep.image_id} className="cluster-image-cell">
                                   {/* Feedback buttons - only allow one selection */}
                                   <div
                                     className={`quick-feedback-btn-corner correct ${isSelected ? 'selected' : ''}`}
-                                    title={`Select Cluster ${rep.cluster_id} to merge (similarity: ${rep.similarity.toFixed(2)})`}
+                                    title={otherRowActive
+                                      ? `Finish or cancel the selection under Cluster ${sourceCluster.cluster_id} first`
+                                      : `Select Cluster ${rep.cluster_id} to merge (similarity: ${rep.similarity.toFixed(2)})`}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       handleSelectTargetRepresentative(cluster, rep);
@@ -1253,12 +1262,12 @@ const Collage = () => {
               })}
 
               {/* Confirm merge button */}
-              {mergeSelectedTarget && (
+              {sourceCluster && Object.keys(mergeTargets).length > 0 && (
                 <button
                   className="recluster-button confirm-merge-button"
                   onClick={handleConfirmMerge}
                 >
-                  Re-cluster with Feedback (Merge Cluster {sourceCluster.cluster_id} with Cluster {mergeSelectedTarget.cluster_id})
+                  Merge Cluster {sourceCluster.cluster_id} with {Object.keys(mergeTargets).map(id => `Cluster ${id}`).join(', ')}
                 </button>
               )}
             </div>
@@ -1625,6 +1634,9 @@ const Collage = () => {
 
                   <div className="match-comparison">
                     <div className="comparison-image">
+                      {selectedMatch.clusterMode && mergeMode && (
+                        <div className="comparison-cluster">Cluster {selectedMatch.clusterId}</div>
+                      )}
                       <ZoomableImage
                         src={getImageUrl(selectedMatch.clusterMode && selectedMatch.queryResult.original_image_path
                           ? selectedMatch.queryResult.original_image_path   // full frame in clustering mode
@@ -1641,6 +1653,9 @@ const Collage = () => {
                       </div>
                     </div>
                     <div className="comparison-image">
+                      {selectedMatch.clusterMode && mergeMode && selectedMatch.mergeRep && (
+                        <div className="comparison-cluster">Cluster {selectedMatch.mergeRep.cluster_id}</div>
+                      )}
                       <ZoomableImage
                         src={getImageUrl(selectedMatch.clusterMode && selectedMatch.match.original_image_path
                           ? selectedMatch.match.original_image_path
@@ -1668,9 +1683,9 @@ const Collage = () => {
                       <div className="feedback-section">
                         <p>
                           {sourceCluster?.cluster_id === selectedMatch.clusterId
-                            && mergeSelectedTarget?.image_id === selectedMatch.match.gallery_image_id
-                            ? `Selected as merge target for Cluster ${selectedMatch.clusterId}`
-                            : 'Select this representative to merge with?'}
+                            && selectedMatch.mergeRep && mergeTargets[selectedMatch.mergeRep.cluster_id]
+                            ? `Cluster ${selectedMatch.mergeRep.cluster_id} selected to merge with Cluster ${selectedMatch.clusterId}`
+                            : `Select Cluster ${selectedMatch.mergeRep?.cluster_id ?? '?'} to merge with Cluster ${selectedMatch.clusterId}?`}
                         </p>
                         <div className="feedback-buttons">
                           <button
