@@ -554,7 +554,7 @@ const Collage = () => {
     if (genders.size > 1) {
       text += '\n\nTheir genders differ: they will be cleared. Pick the merged cluster\'s gender after reclustering.';
     }
-    text += '\n\nThis writes must-links between their representatives; "Re-cluster with Feedback" applies them. It cannot be undone afterwards.';
+    text += '\n\nThis cannot be undone once reclustered.';
     if (!window.confirm(text)) return;
 
     try {
