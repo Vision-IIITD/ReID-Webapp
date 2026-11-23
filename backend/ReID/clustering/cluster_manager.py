@@ -23,9 +23,10 @@ from .faiss_rerank import compute_jaccard_distance
 # unknown, non-tiger species - encodes as 0.0, which is neutral.
 FLANK_ENCODING = {"left": 1.0, "right": -1.0}
 
-# A refined cluster inherits the previous round's number only if it shares at least this much of
-# its membership (Jaccard) with that cluster; one shared image could mean anything. Fresh numbers
-# are above every number the session has stored, so the results endpoints sort by number.
+# A refined cluster inherits the previous round's number if it shares at least this much of its
+# membership (Jaccard) with that cluster; one shared image could mean anything. A cluster that
+# contains the whole previous cluster inherits regardless (stabilise_labels). Fresh numbers are
+# above every number the session has stored, so the results endpoints sort by number.
 STABLE_ID_MIN_JACCARD = 0.2
 
 # Outlier suggestions written per cluster by store_clustering_results. 0 since 2026-11-13: outliers
@@ -299,7 +300,9 @@ class ClusteringManager:
         Both arrays are positional over the same ORDER BY ui.id list. Old and new clusters are
         matched one-to-one (Hungarian on the Jaccard overlap of their members); a matched new
         cluster takes the old number, an unmatched one gets a fresh number above every number the
-        session has ever stored, so a retired number never comes back. Outliers (-1) are untouched.
+        session has ever stored, so a retired number never comes back.
+        A match counts at Jaccard >= STABLE_ID_MIN_JACCARD, or when the old cluster lies entirely
+        inside the new one. Outliers (-1) are untouched.
         constrained_clustering renumbers its output 0..m-1, so this runs after refine_clustering
         and before compute_medoids (whose dict is keyed by label).
         """
@@ -328,7 +331,12 @@ class ClusteringManager:
             cost = np.ones((size, size))
             cost[:len(new_ids), :len(old_ids)] = 1 - jaccard
             for i, j in zip(*linear_sum_assignment(cost)):
-                if i < len(new_ids) and j < len(old_ids) and jaccard[i, j] >= STABLE_ID_MIN_JACCARD:
+                if i >= len(new_ids) or j >= len(old_ids):
+                    continue   # padding row/column of the square cost matrix
+                # Inherit at enough overlap, or when the old cluster lies entirely inside the new one:
+                # it only grew (outliers matched in, or smaller clusters merged into it).
+                contained = old_members[old_ids[j]] <= new_members[new_ids[i]]
+                if jaccard[i, j] >= STABLE_ID_MIN_JACCARD or contained:
                     inherited[new_ids[i]] = (old_ids[j], float(jaccard[i, j]))
 
         # Fresh numbers start above everything this session has stored, in any iteration.
