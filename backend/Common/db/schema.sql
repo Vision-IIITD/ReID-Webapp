@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS cluster_feedback (
     medoid_id INTEGER REFERENCES uploaded_images(id),
     is_correct BOOLEAN NOT NULL,  -- True = ML pair, False = CL pair
     -- 'user' = clicked on the page; 'finalize' = written by POST /finalize-cluster for every member of
-    -- a finalised cluster (deleted again when the cluster is un-finalised)
+    -- a finalised cluster (deleted again when the cluster is un-finalised); 'merge' = medoid-to-medoid
+    -- must-links of POST /merge-clusters; 'local_match' = must-link of a Local ID Matching select
     source VARCHAR(20) DEFAULT 'user',
     created_at TIMESTAMP DEFAULT NOW()
 );
@@ -123,6 +124,18 @@ CREATE TABLE IF NOT EXISTS finalized_clusters (
     gender VARCHAR(20),
     created_at TIMESTAMP DEFAULT NOW(),
     UNIQUE(session_id, cluster_label)
+);
+
+-- Local ID Matching: outliers the user rejected for a finalised cluster number. Only a hide list for
+-- that cluster's row on the matching page. Not a constraint: reclustering, merging and the matching
+-- checks never read it.
+CREATE TABLE IF NOT EXISTS local_match_rejections (
+    id SERIAL PRIMARY KEY,
+    session_id VARCHAR(255) REFERENCES reid_sessions(id) ON DELETE CASCADE,
+    cluster_label INTEGER NOT NULL,
+    image_id INTEGER REFERENCES uploaded_images(id) ON DELETE CASCADE,
+    created_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE(session_id, cluster_label, image_id)
 );
 
 -- Store distance matrices (metadata only, actual matrix saved as numpy file)

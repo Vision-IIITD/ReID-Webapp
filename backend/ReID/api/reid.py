@@ -45,6 +45,11 @@ CLUSTER_GENDERS = ["Male", "Female", "Lactating Female", "Cub", "Unknown"]
 # no gender (unset, or cluster not finalised) -> no letter
 GENDER_LETTER = {"Male": "M", "Female": "F", "Lactating Female": "L", "Cub": "C", "Unknown": "U"}
 
+# Local ID Matching (GET / POST /local-match): the source its cluster_feedback rows carry, and how many
+# ranked candidates the listing sends per finalised cluster (the page shows the first few of them)
+LOCAL_MATCH_SOURCE = 'local_match'
+LOCAL_MATCH_CANDIDATES_SENT = 100
+
 # Pipeline will be initialized per session with appropriate model
 
 def run_reid_pipeline_with_model(session_id: str, user_id: int, model_type: str):
@@ -700,7 +705,8 @@ def save_cluster_feedback(cur, session_id, iteration, items, source='user'):
     Cluster members therefore never lose feedback: ML = always together, CL = never together.
 
     `source` is stored on every row written: 'user' for answers given on the page, 'merge' for the
-    representative must-links POST /merge-clusters writes (lock rows use 'finalize', written elsewhere).
+    representative must-links POST /merge-clusters writes, 'local_match' for the must-link a Local ID
+    Matching select writes (lock rows use 'finalize', written elsewhere).
     """
     for item in items:
         x, y = item.image_id, item.medoid_id
@@ -1183,7 +1189,7 @@ async def refine_clustering(
 
             logger.info(f"ID to Index mapping: {len(id_to_idx)} images")
 
-            n_lock = 0   # must-links written by finalising or merging (source 'finalize' / 'merge'), one count below
+            n_lock = 0   # must-links written by finalising, merging or Local ID Matching, one count below
             for img_id, medoid_id, is_correct, source in all_feedback:
                 if img_id not in id_to_idx or medoid_id not in id_to_idx:
                     logger.warning(f"Skipping feedback: img_id={img_id} or medoid_id={medoid_id} not in mapping")
@@ -1192,7 +1198,7 @@ async def refine_clustering(
                 img_idx = id_to_idx[img_id]
                 medoid_idx = id_to_idx[medoid_id]
 
-                if is_correct and source in ('finalize', 'merge'):
+                if is_correct and source in ('finalize', 'merge', LOCAL_MATCH_SOURCE):
                     ml_pairs.append((img_idx, medoid_idx))
                     n_lock += 1
                 elif is_correct:
@@ -1203,7 +1209,7 @@ async def refine_clustering(
                     # Cannot-link: image should NOT be in same cluster as medoid
                     cl_pairs.append((img_idx, medoid_idx))
                     logger.info(f"Added CL pair: image_id={img_id}(idx={img_idx}) </> medoid_id={medoid_id}(idx={medoid_idx})")
-            logger.info(f"Added {n_lock} ML pairs from finalised clusters and merges")
+            logger.info(f"Added {n_lock} ML pairs from finalised clusters, merges and Local ID Matching")
 
         # Run refinement in background
         logger.info(f"Starting clustering refinement for session {request.session_id}")
@@ -1674,6 +1680,391 @@ async def get_all_cluster_similarities(
     finally:
         if conn:
             conn.close()
+
+
+# ========== LOCAL ID MATCHING ==========
+# Outliers of the latest iteration are offered under the finalised clusters, ranked by similarity to
+# each cluster's medoid. A select places the outlier in the cluster at once (label UPDATE in the
+# latest iteration) and writes a must-link row to the medoid (source = LOCAL_MATCH_SOURCE); a deselect
+# reverses both. A reject only hides the outlier from that cluster's row (table local_match_rejections):
+# it writes no feedback row and constrains nothing. Nothing here writes a cannot-link or runs a recluster.
+
+def _local_match_guard(cur, session_id, user_id):
+    """Checks shared by the Local ID Matching routes; returns the latest iteration.
+
+    The session must be the user's, in clustering mode and not mid-recluster, and its latest
+    iteration must hold no suggestion rows: a session last reclustered while outlier suggestions
+    were still generated shows them with a tick, and that tick could tie an image placed here to a
+    second cluster. One recluster removes them."""
+    cur.execute(
+        "SELECT clustering_mode, processing_status FROM reid_sessions WHERE id = %s AND user_id = %s",
+        (session_id, user_id)
+    )
+    session = cur.fetchone()
+    if not session:
+        raise HTTPException(status_code=403, detail="Access denied")
+    if not session[0]:
+        raise HTTPException(status_code=400, detail="Session is not in clustering mode")
+    if session[1] != 'completed':
+        raise HTTPException(status_code=409, detail="The session is being processed; try again when it has finished")
+    cur.execute("SELECT MAX(iteration) FROM cluster_assignments WHERE session_id = %s", (session_id,))
+    iteration = cur.fetchone()[0]
+    if iteration is None:
+        raise HTTPException(status_code=404, detail="No clustering results found")
+    cur.execute("""
+        SELECT 1 FROM cluster_assignments
+        WHERE session_id = %s AND iteration = %s AND is_outlier_suggestion = TRUE
+        LIMIT 1
+    """, (session_id, iteration))
+    if cur.fetchone():
+        raise HTTPException(
+            status_code=400,
+            detail="This session still shows suggested outliers from an earlier version. "
+                   "Recluster once, then open Local ID Matching."
+        )
+    return iteration
+
+
+class _LocalMatchState:
+    """A session's latest iteration as the Local ID Matching checks see it; read once per request.
+
+    chain(image): the image's must-link component over the "yes" rows of every source, widened by
+    one link between each finalised cluster's medoid and every image labelled with that cluster
+    (the lock rows normally give exactly that; the check must not depend on them). An image with no
+    link is its own chain. For a finalised cluster, chain(medoid) is the cluster's side."""
+
+    def __init__(self, cur, session_id, iteration):
+        cur.execute("""
+            SELECT image_id, cluster_label, is_medoid, similarity_to_medoid FROM cluster_assignments
+            WHERE session_id = %s AND iteration = %s AND NOT COALESCE(is_outlier_suggestion, FALSE)
+        """, (session_id, iteration))
+        self.label_of, self.medoid_of, self.similarity_of = {}, {}, {}
+        for image_id, label, is_medoid, similarity in cur.fetchall():
+            self.label_of[image_id] = label
+            self.similarity_of[image_id] = similarity
+            if is_medoid and label >= 0:
+                self.medoid_of[label] = image_id
+
+        finalized = _finalized_labels(cur, session_id)
+        self.final_labels = sorted(label for label in finalized if label in self.medoid_of)
+        final = set(self.final_labels)
+
+        cur.execute("""
+            SELECT ui.id, ac.flank FROM uploaded_images ui
+            JOIN animal_crops ac ON ac.uploaded_image_id = ui.id
+            WHERE ui.session_id = %s AND ac.detection_confidence > 0
+        """, (session_id,))
+        self.flank_of = dict(cur.fetchall())
+
+        cur.execute("SELECT image_id, medoid_id, is_correct, source FROM cluster_feedback WHERE session_id = %s",
+                    (session_id,))
+        self.rows = cur.fetchall()
+        # Images placed by Local ID Matching: they hold a "yes" row of that source as image_id
+        self.placed = {a for a, b, ok, source in self.rows if ok and source == LOCAL_MATCH_SOURCE}
+
+        # Rejects: {cluster_label: {image_ids}}. A hide list for that cluster's row, never a constraint
+        cur.execute("SELECT cluster_label, image_id FROM local_match_rejections WHERE session_id = %s",
+                    (session_id,))
+        self.rejected = {}
+        for label, image_id in cur.fetchall():
+            self.rejected.setdefault(label, set()).add(image_id)
+
+        self.links = nx.Graph()                                  # the "yes" rows, nothing else
+        self.links.add_edges_from((a, b) for a, b, ok, _ in self.rows if ok)
+        sides = self.links.copy()
+        for image_id, label in self.label_of.items():
+            if label in final and image_id != self.medoid_of[label]:
+                sides.add_edge(image_id, self.medoid_of[label])
+        self._chain = {n: i for i, comp in enumerate(nx.connected_components(sides)) for n in comp}
+        # Chains that hold an image of some cluster, and pairs of chains kept apart by a "no" answer
+        # given on the clustering page (Local ID Matching itself writes no "no" rows)
+        self._clustered = {self._chain[n] for n in self._chain if self.label_of.get(n, -1) >= 0}
+        self._apart = set()
+        for a, b, ok, _ in self.rows:
+            if not ok and self.chain(a) != self.chain(b):
+                self._apart.add(frozenset((self.chain(a), self.chain(b))))
+
+    def chain(self, image_id):
+        return self._chain.get(image_id, ('alone', image_id))
+
+    def refusal(self, image_id, label):
+        """Why the outlier may not join the finalised cluster `label`, or None when it may.
+
+        Rule 1: no "no" answer with one end in the outlier's chain and the other in the cluster's side.
+        Rule 2: an outlier whose chain already reaches a cluster may join that cluster only."""
+        mine, theirs = self.chain(image_id), self.chain(self.medoid_of[label])
+        if mine == theirs:
+            return None                                          # already tied to this cluster by earlier answers
+        if mine in self._clustered:
+            return "it is already linked to another cluster by earlier answers"
+        if frozenset((mine, theirs)) in self._apart:
+            return "an earlier 'no' keeps it, or an image linked to it, apart from this cluster"
+        return None
+
+    def linked_in_cluster(self, image_id, label):
+        """Other images labelled `label` that the image stays must-linked to once its own Local ID
+        Matching "yes" row is set aside. Non-empty means the next recluster would bring it back."""
+        links = self.links.copy()
+        links.remove_edges_from((a, b) for a, b, ok, source in self.rows
+                                if ok and source == LOCAL_MATCH_SOURCE and a == image_id)
+        if image_id not in links:
+            return []
+        return sorted(n for n in nx.node_connected_component(links, image_id)
+                      if n != image_id and self.label_of.get(n, -1) == label)
+
+    def removable(self, image_id, label):
+        return image_id != self.medoid_of.get(label) and not self.linked_in_cluster(image_id, label)
+
+    def blocked(self):
+        """{cluster_label: [image_ids]}: outliers a rule keeps out of that cluster's row. Only an
+        outlier that appears in some feedback row can be blocked; every other outlier is alone."""
+        seen = {n for a, b, _, _ in self.rows for n in (a, b)}
+        outliers = sorted(n for n in seen if self.label_of.get(n) == -1)
+        result = {}
+        for label in self.final_labels:
+            ids = [n for n in outliers if self.refusal(n, label)]
+            if ids:
+                result[label] = ids
+        return result
+
+
+def _local_match_features(cur, session_id):
+    """(features or None, {image_id: row}) with the positional ORDER BY ui.id mapping every other
+    reader of features.npy uses. The file holds raw embeddings: normalise before any dot product."""
+    cur.execute("""
+        SELECT ui.id, ROW_NUMBER() OVER (ORDER BY ui.id) - 1 AS idx
+        FROM uploaded_images ui
+        JOIN animal_crops ac ON ac.uploaded_image_id = ui.id
+        WHERE ui.session_id = %s AND ac.detection_confidence > 0
+        ORDER BY ui.id
+    """, (session_id,))
+    id_to_idx = {row[0]: row[1] for row in cur.fetchall()}
+    features_path = os.path.join(REID_UPLOAD_DIR, session_id, "features.npy")
+    if not os.path.exists(features_path):
+        logger.error(f"Features file not found: {features_path}")
+        return None, id_to_idx
+    features = np.load(features_path, mmap_mode='r')
+    return features, {i: idx for i, idx in id_to_idx.items() if idx < features.shape[0]}
+
+
+def _unit_rows(features, rows):
+    """The given rows of the raw feature matrix as float64 unit vectors."""
+    block = np.asarray(features[np.asarray(rows, dtype=np.intp)], dtype=np.float64).reshape(len(rows), -1)
+    return block / np.maximum(np.linalg.norm(block, axis=1, keepdims=True), 1e-12)
+
+
+def _local_match_payload(cur, session_id, iteration, state, with_candidates):
+    """What the page needs: per finalised cluster the images matched to it, the outliers a rule
+    keeps out of its row and the outliers the user rejected for it; with `with_candidates` also
+    its ranked candidates and the display data of every listed image."""
+    matched = {label: [] for label in state.final_labels}
+    for image_id in sorted(state.placed):
+        label = state.label_of.get(image_id, -1)
+        if label in matched and image_id != state.medoid_of[label]:
+            matched[label].append({
+                "image_id": image_id,
+                "similarity": state.similarity_of.get(image_id),
+                "removable": state.removable(image_id, label)
+            })
+    payload = {
+        "session_id": session_id,
+        "iteration": iteration,
+        "matched": matched,
+        "blocked": state.blocked(),
+        "rejected": {label: sorted(state.rejected[label])
+                     for label in state.final_labels if state.rejected.get(label)}
+    }
+    if not with_candidates:
+        return payload
+
+    candidates = {label: [] for label in state.final_labels}
+    features, id_to_idx = _local_match_features(cur, session_id)
+    outliers = sorted(i for i, label in state.label_of.items() if label == -1 and i in id_to_idx)
+    if features is not None and outliers:
+        outlier_units = _unit_rows(features, [id_to_idx[i] for i in outliers])
+        for label in state.final_labels:
+            medoid_id = state.medoid_of[label]
+            if medoid_id not in id_to_idx:
+                continue
+            medoid_unit = _unit_rows(features, [id_to_idx[medoid_id]])[0]
+            similarity = (outlier_units @ medoid_unit + 1) / 2          # the scale of similarity_to_medoid
+            hidden = set(payload["blocked"].get(label, ())) | state.rejected.get(label, set())
+            medoid_flank = state.flank_of.get(medoid_id)
+            for k in np.argsort(-similarity):
+                image_id = outliers[k]
+                flank = state.flank_of.get(image_id)
+                if flank and medoid_flank and flank != medoid_flank:
+                    continue                                            # never across flanks; an unknown flank is not filtered
+                if image_id in hidden:
+                    continue
+                candidates[label].append([image_id, round(float(similarity[k]), 4)])
+                if len(candidates[label]) == LOCAL_MATCH_CANDIDATES_SENT:
+                    break
+
+    listed = sorted({c[0] for rows in candidates.values() for c in rows}
+                    | {m["image_id"] for rows in matched.values() for m in rows})
+    images = {}
+    if listed:
+        cur.execute("""
+            SELECT ui.id, ac.cropped_image_path, ui.image_path, ac.crop_coordinates
+            FROM uploaded_images ui
+            JOIN animal_crops ac ON ac.uploaded_image_id = ui.id
+            WHERE ui.id = ANY(%s) AND ac.detection_confidence > 0
+        """, (listed,))
+        for image_id, crop_path, original_path, crop_box in cur.fetchall():
+            images[image_id] = {"image_path": crop_path, "original_image_path": original_path, "crop_box": crop_box}
+    payload["candidates"] = candidates
+    payload["images"] = images
+    return payload
+
+
+@router.get("/local-match/{session_id}")
+async def get_local_match(session_id: str, user_id: int = Depends(get_current_user)):
+    """Local ID Matching listing: for every finalised cluster of the latest iteration, the outliers
+    that may join it (same flank as the medoid, no rule against it), ranked by similarity to the
+    medoid, and the images already matched to it. Read-only."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            iteration = _local_match_guard(cur, session_id, user_id)
+            state = _LocalMatchState(cur, session_id, iteration)
+            return _local_match_payload(cur, session_id, iteration, state, with_candidates=True)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Local match listing failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+
+class LocalMatchRequest(BaseModel):
+    session_id: str
+    cluster_label: int       # a finalised cluster of the latest iteration
+    image_id: int
+    action: str              # 'select' | 'deselect' | 'reject'
+
+
+@router.post("/local-match")
+async def post_local_match(request: LocalMatchRequest, user_id: int = Depends(get_current_user)):
+    """One Local ID Matching action on (image, finalised cluster).
+
+    select:   the outlier becomes a member at once (label UPDATE in the latest iteration) and gets a
+              must-link row to the cluster's medoid. Refused when a "no" answer would end up inside
+              the joined chain, when the image is already linked to another cluster, or across flanks.
+    deselect: reverses a select: label back to -1, the image's own Local ID Matching "yes" row deleted.
+    reject:   hides the outlier from that cluster's row (local_match_rejections). No feedback row is
+              written and nothing is constrained; other clusters still list the image.
+    Returns the matched, blocked and rejected sets and the session's feedback rows, for the page to mirror."""
+    if request.action not in ('select', 'deselect', 'reject'):
+        raise HTTPException(status_code=400, detail="action must be 'select', 'deselect' or 'reject'")
+    session_id, label, image_id = request.session_id, request.cluster_label, request.image_id
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            iteration = _local_match_guard(cur, session_id, user_id)
+            state = _LocalMatchState(cur, session_id, iteration)
+            if label not in state.final_labels:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Cluster {label} is not a finalised cluster of the latest iteration; reload the page"
+                )
+            if image_id not in state.label_of:
+                raise HTTPException(status_code=404, detail="Image is not part of this session's clustering")
+            medoid_id = state.medoid_of[label]
+            current = state.label_of[image_id]
+
+            if request.action == 'select':
+                if current != -1:
+                    raise HTTPException(status_code=409, detail="Image is no longer an outlier; reload the page")
+                flank, medoid_flank = state.flank_of.get(image_id), state.flank_of.get(medoid_id)
+                if flank and medoid_flank and flank != medoid_flank:
+                    raise HTTPException(status_code=400, detail="Image and cluster are of different flanks")
+                reason = state.refusal(image_id, label)
+                if reason:
+                    logger.warning(f"Local match refused: image {image_id} into cluster {label} "
+                                   f"of session {session_id}: {reason}")
+                    raise HTTPException(status_code=400,
+                                        detail=f"Cannot place this image in Cluster {label}: {reason}")
+
+                similarity = None
+                features, id_to_idx = _local_match_features(cur, session_id)
+                if features is not None and image_id in id_to_idx and medoid_id in id_to_idx:
+                    pair = _unit_rows(features, [id_to_idx[image_id], id_to_idx[medoid_id]])
+                    similarity = float((pair[0] @ pair[1] + 1) / 2)
+
+                cur.execute("""
+                    UPDATE cluster_assignments SET cluster_label = %s, similarity_to_medoid = %s
+                    WHERE session_id = %s AND iteration = %s AND image_id = %s
+                      AND NOT COALESCE(is_outlier_suggestion, FALSE) AND cluster_label = -1
+                """, (label, similarity, session_id, iteration, image_id))
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    raise HTTPException(status_code=409, detail="Image is no longer an outlier; reload the page")
+                # The pair may already hold a "yes" (an answer no recluster applied); it is kept as it is
+                if not state.links.has_edge(image_id, medoid_id):
+                    save_cluster_feedback(
+                        cur, session_id, iteration,
+                        [ClusterFeedbackItem(image_id=image_id, medoid_id=medoid_id, is_correct=True)],
+                        source=LOCAL_MATCH_SOURCE
+                    )
+                logger.info(f"Local match: image {image_id} placed in cluster {label} of session {session_id}")
+
+            elif request.action == 'deselect':
+                if current != label:
+                    raise HTTPException(status_code=409, detail=f"Image is not in Cluster {label}; reload the page")
+                if image_id == medoid_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="This image is the cluster's representative now and cannot be removed here"
+                    )
+                if image_id not in state.placed:
+                    raise HTTPException(status_code=400, detail="This image was not placed by Local ID Matching")
+                linked = state.linked_in_cluster(image_id, label)
+                if linked:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Cannot remove: other answers still link this image to image(s) {linked[:5]} "
+                               f"of Cluster {label}"
+                    )
+                cur.execute("""
+                    UPDATE cluster_assignments SET cluster_label = -1, similarity_to_medoid = NULL
+                    WHERE session_id = %s AND iteration = %s AND image_id = %s
+                      AND NOT COALESCE(is_outlier_suggestion, FALSE) AND cluster_label = %s
+                      AND NOT COALESCE(is_medoid, FALSE)
+                """, (session_id, iteration, image_id, label))
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    raise HTTPException(status_code=409, detail=f"Image is not in Cluster {label}; reload the page")
+                cur.execute("""
+                    DELETE FROM cluster_feedback
+                    WHERE session_id = %s AND source = %s AND is_correct = TRUE AND image_id = %s
+                """, (session_id, LOCAL_MATCH_SOURCE, image_id))
+                logger.info(f"Local match: image {image_id} removed from cluster {label} of session {session_id}")
+
+            else:   # reject: hide the outlier from this cluster's row; no feedback row, no constraint
+                if current != -1:
+                    raise HTTPException(status_code=409, detail="Image is no longer an outlier; reload the page")
+                cur.execute("""
+                    INSERT INTO local_match_rejections (session_id, cluster_label, image_id)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (session_id, cluster_label, image_id) DO NOTHING
+                """, (session_id, label, image_id))
+                logger.info(f"Local match: image {image_id} hidden from the row of cluster {label} of session {session_id}")
+
+            conn.commit()
+            state = _LocalMatchState(cur, session_id, iteration)      # as it is after the write
+            payload = _local_match_payload(cur, session_id, iteration, state, with_candidates=False)
+            payload["feedback"] = _session_feedback_rows(cur, session_id)
+            return payload
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Local match action failed: {e}", exc_info=True)
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
 
 
 @router.get("/download-clustering-results/{session_id}")
