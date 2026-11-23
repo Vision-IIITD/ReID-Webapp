@@ -23,6 +23,13 @@ const feedbackRowsToMap = (rows) => {
 };
 // Gender labels a finalised cluster may carry; must match CLUSTER_GENDERS in reid.py
 const CLUSTER_GENDERS = ['Male', 'Female', 'Lactating Female', 'Cub', 'Unknown'];
+// Local ID Matching: open candidates shown per cluster, and how many the server sends at most
+// (must match LOCAL_MATCH_CANDIDATES_SENT in reid.py)
+const LOCAL_MATCH_SHOWN = 9;
+const LOCAL_MATCH_SENT = 100;
+// Rows the system applies when it writes them (finalise lock rows, Local ID Matching must-links) are
+// not pending answers: they do not count for Recluster and do not block the downloads
+const isPendingAnswer = (f) => f.source !== 'finalize' && f.source !== 'local_match';
 
 const Collage = () => {
   const location = useLocation();
@@ -67,6 +74,15 @@ const Collage = () => {
   const [mergeTopK, setMergeTopK] = useState(10);
   const [mergeTargets, setMergeTargets] = useState({});   // {target cluster_id: representative} chosen under sourceCluster
   const [isLoadingSimilarities, setIsLoadingSimilarities] = useState(false);
+
+  // Local ID Matching state
+  const [matchMode, setMatchMode] = useState(false);
+  const [matchData, setMatchData] = useState(null);         // GET /reid/local-match: candidates and images as sent, plus `full`
+  const [matchMatched, setMatchMatched] = useState({});     // {cluster_id: [{image_id, similarity, removable}]}
+  const [matchBlocked, setMatchBlocked] = useState({});     // {cluster_id: [image_ids]} a rule keeps out of that row
+  const [matchRejected, setMatchRejected] = useState({});   // {cluster_id: [image_ids]} rejected for that row
+  const [isLoadingMatch, setIsLoadingMatch] = useState(false);
+  const [matchBusy, setMatchBusy] = useState(false);        // a select / deselect / reject request is running
 
   useEffect(() => {
     // Redirect if no session ID
@@ -235,7 +251,7 @@ const Collage = () => {
   // Answers given in the round on screen are not reflected in the clustering until a Recluster
   // (a "no" in particular leaves the image in its cluster folder). Refuse the image downloads until then.
   const blockIfFeedbackPending = () => {
-    const pending = Object.values(clusterFeedback).filter(f => f.iteration === currentIteration && f.source !== 'finalize').length;
+    const pending = Object.values(clusterFeedback).filter(f => f.iteration === currentIteration && isPendingAnswer(f)).length;
     if (pending === 0) return false;
     alert(`You have ${pending} answer${pending === 1 ? '' : 's'} from this round that the clustering does not reflect yet. ` +
           `Click "Re-cluster with Feedback" first, then download.`);
@@ -351,7 +367,7 @@ const Collage = () => {
   };
 
   const handleRecluster = async () => {
-    if (Object.values(clusterFeedback).filter(f => f.source !== 'finalize').length === 0) {
+    if (Object.values(clusterFeedback).filter(isPendingAnswer).length === 0) {
       alert("Please provide some feedback first by marking images as correct (✓) or incorrect (✗)");
       return;
     }
@@ -649,6 +665,152 @@ const Collage = () => {
     (allClusterSimilarities[cluster.cluster_id] || [])
       .filter(rep => !hasClWith(cluster.medoid_image_id, rep.medoid_image_id ?? rep.image_id));
 
+  // ----- Local ID Matching -----
+  // The server lists, per finalised cluster, the outliers that may join it (GET /reid/local-match).
+  // A tick places one (select), the cross on a matched image takes it out again (deselect), the cross
+  // on a candidate hides it from that cluster's row (reject; no feedback row is written).
+  const applyMatchSets = (data) => {
+    setMatchMatched(data.matched || {});
+    setMatchBlocked(data.blocked || {});
+    setMatchRejected(data.rejected || {});
+  };
+
+  const loadLocalMatch = async () => {
+    const response = await apiFetch(`${API_BASE_URL}/reid/local-match/${sessionId}`, { credentials: 'include' });
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}`;
+      try { detail = (await response.json()).detail || detail; } catch (e) { /* keep status */ }
+      throw new Error(detail);
+    }
+    const data = await response.json();
+    // full[cluster]: the server sent as many candidates as it sends at most, so it may hold more
+    const full = {};
+    Object.entries(data.candidates || {}).forEach(([id, sent]) => { full[id] = sent.length >= LOCAL_MATCH_SENT; });
+    setMatchData({ ...data, full });
+    applyMatchSets(data);
+  };
+
+  const handleMatchMode = async () => {
+    if ((clusterSummary?.finalized_clusters ?? 0) < 1) {
+      alert('Local ID Matching needs at least one finalised cluster. Finalise one first (tick on its representative).');
+      return;
+    }
+    try {
+      setIsLoadingMatch(true);
+      await loadLocalMatch();
+      setMatchMode(true);
+    } catch (error) {
+      console.error('Opening Local ID Matching failed:', error);
+      alert(`Could not open Local ID Matching: ${error.message}`);
+    } finally {
+      setIsLoadingMatch(false);
+    }
+  };
+
+  // Leaving re-reads results and feedback, so the grid, the header counts and the feedback map show
+  // the images matched meanwhile
+  const handleExitMatchMode = async () => {
+    setMatchMode(false);
+    setMatchData(null);
+    setShowDialog(false);
+    await fetchResults();
+  };
+
+  // A cluster's candidates still open: not kept out by a rule, not rejected for this cluster. An image
+  // placed in any cluster is taken out of every list when it is placed (handleMatchAction).
+  const matchOpenCandidates = (clusterId) => {
+    const hidden = new Set([...(matchBlocked[clusterId] || []), ...(matchRejected[clusterId] || [])]);
+    const info = matchData?.images || {};
+    return (matchData?.candidates?.[clusterId] || [])
+      .filter(([imageId]) => !hidden.has(imageId))
+      .map(([imageId, similarity]) => ({
+        ...(info[imageId] || {}), image_id: imageId, similarity_to_medoid: similarity, matched: false
+      }));
+  };
+  // What a cluster's row shows: the images matched to it, then the first LOCAL_MATCH_SHOWN open candidates
+  const matchRow = (cluster) => {
+    const info = matchData?.images || {};
+    const matched = (matchMatched[cluster.cluster_id] || []).map(m => ({
+      ...(info[m.image_id] || {}), image_id: m.image_id, similarity_to_medoid: m.similarity, matched: true, removable: m.removable
+    }));
+    return [...matched, ...matchOpenCandidates(cluster.cluster_id).slice(0, LOCAL_MATCH_SHOWN)];
+  };
+
+  // One action on (cluster, image): 'select', 'deselect' or 'reject'. Clicks are ignored while a
+  // request runs, so a double-click on a matched image cannot deselect it and then reject it.
+  // Returns true when the server applied it.
+  const handleMatchAction = async (clusterId, imageId, action) => {
+    if (matchBusy || !matchData) return false;
+    setMatchBusy(true);
+    try {
+      const response = await apiFetch(`${API_BASE_URL}/reid/local-match`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, cluster_label: clusterId, image_id: imageId, action })
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try { detail = (await response.json()).detail || detail; } catch (e) { /* keep status */ }
+        throw new Error(detail);
+      }
+      const data = await response.json();
+      applyMatchSets(data);
+      setClusterFeedback(feedbackRowsToMap(data.feedback));
+      // A placed image is a candidate nowhere any more
+      const candidates = action === 'select'
+        ? Object.fromEntries(Object.entries(matchData.candidates || {})
+            .map(([id, sent]) => [id, sent.filter(c => c[0] !== imageId)]))
+        : (matchData.candidates || {});
+      // A row that has used up what was sent, while the server may hold more
+      const short = Object.entries(candidates).some(([id, sent]) => {
+        if (!matchData.full?.[id]) return false;
+        const hidden = new Set([...((data.blocked || {})[id] || []), ...((data.rejected || {})[id] || [])]);
+        return sent.filter(c => !hidden.has(c[0])).length < LOCAL_MATCH_SHOWN;
+      });
+      // A deselected image goes back among the candidates, and a short row needs more: list afresh
+      if (action === 'deselect' || short) await loadLocalMatch();
+      else setMatchData(prev => ({ ...prev, candidates }));
+      return true;
+    } catch (error) {
+      console.error('Local ID Matching action failed:', error);
+      alert(`Local ID Matching: ${error.message}`);
+      return false;
+    } finally {
+      setMatchBusy(false);
+    }
+  };
+
+  // Compare dialog for a row item, against the cluster's representative
+  const openMatchItem = (cluster, item) =>
+    handleClusterImageClick(cluster, item, representativeOf(cluster),
+      { matchItem: { matched: !!item.matched, removable: !!item.removable } });
+
+  // Dialog buttons and keys: act on the open image. With `andNext` (Enter and N, as on the clustering
+  // page; and always after a reject, because the image leaves the row) the dialog then opens the next
+  // image of that cluster's row, or closes when there is none. Without it the dialog stays on the
+  // image and shows its new state. The step waits for the server's answer, because every action
+  // changes the row.
+  const matchDialogAction = async (action, andNext) => {
+    const cluster = clusterResults.find(c => c.cluster_id === selectedMatch.clusterId);
+    if (!cluster) return;
+    const imageId = selectedMatch.match.gallery_image_id;
+    const open = matchOpenCandidates(cluster.cluster_id);
+    const at = open.findIndex(item => item.image_id === imageId);
+    const row = matchRow(cluster);
+    // After a candidate: the candidate behind it (also when that one is not among the nine shown yet).
+    // After a matched image: whatever follows it in the row.
+    const next = at >= 0 ? open[at + 1] : row[row.findIndex(item => item.image_id === imageId) + 1];
+    const ok = await handleMatchAction(cluster.cluster_id, imageId, action);
+    if (!ok) return;
+    if (andNext || action === 'reject') {
+      if (next) openMatchItem(cluster, next);
+      else setShowDialog(false);
+    } else {
+      const matched = action === 'select';
+      setSelectedMatch(prev => prev && ({ ...prev, matchItem: { matched, removable: matched } }));
+    }
+  };
+
   const getImageUrl = (imagePath, imageSessionId = null) => {
     if (!imagePath) {
       console.warn("Invalid image path:", imagePath);
@@ -808,6 +970,9 @@ const Collage = () => {
   // cluster's images in grid order (members, then suggested outliers, all pages), or in merge
   // mode through the representatives shown for the cluster, in their order; Y / N answer (in merge
   // mode: pick / clear the merge target); Enter answers yes and steps on; Escape closes.
+  // In Local ID Matching the keys mean the same: the arrows walk the cluster's row, Y selects the open
+  // candidate, Enter selects it and steps on, N rejects it (or takes a matched image out again) and
+  // steps on.
   useEffect(() => {
     if (!showDialog || !selectedMatch || !selectedMatch.clusterMode) return undefined;
 
@@ -815,11 +980,14 @@ const Collage = () => {
     if (!cluster) return undefined;
     const items = mergeMode
       ? mergeCandidates(cluster)
-      : cluster.images.filter(img => img.image_id !== cluster.medoid_image_id);
+      : matchMode
+        ? matchRow(cluster)
+        : cluster.images.filter(img => img.image_id !== cluster.medoid_image_id);
     const index = items.findIndex(item => item.image_id === selectedMatch.match.gallery_image_id);
     const openAt = (i) => {
       if (i < 0 || i >= items.length) return;
       if (mergeMode) openMergeRepresentative(cluster, items[i], representativeOf(cluster));
+      else if (matchMode) openMatchItem(cluster, items[i]);
       else handleClusterImageClick(cluster, items[i], representativeOf(cluster));
     };
 
@@ -827,10 +995,22 @@ const Collage = () => {
     const locked = !mergeMode && (cluster.cluster_id in finalized);
     const answerYes = () => { if (locked) return; mergeMode ? selectMergeTarget(cluster.cluster_id, selectedMatch.mergeRep) : handleFeedback(true); };
     const answerNo = () => { if (locked) return; mergeMode ? deselectMergeTarget(cluster.cluster_id, selectedMatch.mergeRep) : handleFeedback(false); };
+    const openIsMatched = !!selectedMatch.matchItem?.matched;   // Local ID Matching: the open image is already matched
 
     const onKeyDown = (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+      // Local ID Matching: the same keys as below. Y selects, Enter selects and moves to the next image,
+      // N rejects (on a matched image: removes) and moves to the next image. The move is made inside
+      // matchDialogAction once the server has answered, because every action changes the row; the
+      // arrows and Escape fall through to the switch.
+      if (matchMode && ['y', 'Y', 'n', 'N', 'Enter'].includes(e.key)) {
+        if (e.key === 'n' || e.key === 'N') matchDialogAction(openIsMatched ? 'deselect' : 'reject', true);
+        else if (!openIsMatched) matchDialogAction('select', e.key === 'Enter');
+        else if (e.key === 'Enter') openAt(index + 1);
+        e.preventDefault();
+        return;
+      }
       switch (e.key) {
         case 'ArrowRight': openAt(index + 1); break;
         case 'ArrowLeft':  openAt(index - 1); break;
@@ -844,7 +1024,7 @@ const Collage = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showDialog, selectedMatch, clusterResults, clusterFeedback, mergeMode, allClusterSimilarities, mergeTargets, sourceCluster, finalized]);   // eslint-disable-line react-hooks/exhaustive-deps
+  }, [showDialog, selectedMatch, clusterResults, clusterFeedback, mergeMode, allClusterSimilarities, mergeTargets, sourceCluster, finalized, matchMode, matchData, matchMatched, matchBlocked, matchRejected, matchBusy]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Images the reviewer rejected (CL) in the previous iteration, highlighted in purple wherever they
   // now sit, so a moved image is recognisable. Rows keep the iteration they were given in.
@@ -853,8 +1033,9 @@ const Collage = () => {
       .filter(f => !f.isCorrect && f.iteration === currentIteration - 1)
       .map(f => f.imageId)
   );
-  // Lock rows written by finalising a cluster are not answers: they enable nothing and block nothing
-  const userAnswerCount = Object.values(clusterFeedback).filter(f => f.source !== 'finalize').length;
+  // Lock rows written by finalising a cluster, and the must-links of Local ID Matching, are not pending
+  // answers: they enable nothing and block nothing
+  const userAnswerCount = Object.values(clusterFeedback).filter(isPendingAnswer).length;
 
   // Dialog, clustering results only: the open image may become the representative when it is in
   // the medoid's must-link component and is neither the medoid nor the current representative.
@@ -956,7 +1137,7 @@ const Collage = () => {
           )}
         </div>
         <div className="action-buttons">
-          {clusteringMode && !mergeMode && (
+          {clusteringMode && !mergeMode && !matchMode && (
             <button
               className="merge-clusters-button"
               onClick={handleMergeMode}
@@ -974,7 +1155,26 @@ const Collage = () => {
               Cancel Merge
             </button>
           )}
-          {clusteringMode && !mergeMode && (
+          {clusteringMode && !mergeMode && !matchMode && (
+            <button
+              className="local-match-button"
+              onClick={handleMatchMode}
+              disabled={isLoadingMatch}
+              title="Match outliers to the finalised clusters"
+            >
+              {isLoadingMatch ? 'Loading...' : 'Local ID Matching'}
+            </button>
+          )}
+          {clusteringMode && matchMode && (
+            <button
+              className="cancel-merge-button"
+              onClick={handleExitMatchMode}
+              title="Back to the clustering results"
+            >
+              Exit Matching
+            </button>
+          )}
+          {clusteringMode && !mergeMode && !matchMode && (
             <button
               className="download-images-button"
               onClick={handleDownloadImages}
@@ -991,7 +1191,7 @@ const Collage = () => {
               )}
             </button>
           )}
-          {clusteringMode && !mergeMode && (
+          {clusteringMode && !mergeMode && !matchMode && (
             <button
               className="download-images-button"
               onClick={handleDownloadRepresentatives}
@@ -1148,6 +1348,100 @@ const Collage = () => {
               )}
             </div>
           )
+        ) : matchMode ? (
+          /* Local ID Matching: each finalised cluster with the images matched to it and its open candidates */
+          <div className="clustering-content">
+            {clusterResults.filter(c => c.cluster_id in finalized).map((cluster) => {
+              const representativeImage = representativeOf(cluster);
+              const items = matchRow(cluster);
+              const matchedCount = items.filter(item => item.matched).length;
+
+              return (
+                <div key={`match-cluster-${cluster.cluster_id}`} className="cluster-card">
+                  <div className="cluster-header">
+                    <h2>Cluster {cluster.cluster_id}</h2>
+                    <span className="finalized-badge">finalised</span>
+                    <span className="cluster-count">
+                      ({matchedCount} matched here, {items.length - matchedCount} candidates shown)
+                    </span>
+                  </div>
+
+                  <div className="cluster-images-grid">
+                    {/* Rows of 10 (representative + 9 images), as in the clustering view */}
+                    {Array.from({ length: Math.ceil(items.length / 9) || 1 }).map((_, rowIndex) => {
+                      const rowItems = items.slice(rowIndex * 9, rowIndex * 9 + 9);
+
+                      return (
+                        <div key={`row-${rowIndex}`} className="cluster-row">
+                          {rowIndex === 0 ? (
+                            <div className="medoid-cell">
+                              {representativeImage && (
+                                <>
+                                  <img
+                                    src={getImageUrl(representativeImage.image_path)}
+                                    alt="Representative"
+                                    className="medoid-image"
+                                    onError={handleImageError}
+                                  />
+                                  <div className="image-label">Representative</div>
+                                </>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="medoid-cell medoid-placeholder">
+                              <div className="medoid-continuation">↑</div>
+                            </div>
+                          )}
+
+                          {rowItems.map((item) => (
+                            <div key={item.image_id} className="cluster-image-cell">
+                              {/* Tick: select a candidate (lit on a matched image) */}
+                              <div
+                                className={`quick-feedback-btn-corner correct ${item.matched ? 'selected' : ''}`}
+                                title={item.matched
+                                  ? `Matched to Cluster ${cluster.cluster_id}`
+                                  : `Select: place this image in Cluster ${cluster.cluster_id}`}
+                                onClick={() => { if (!item.matched) handleMatchAction(cluster.cluster_id, item.image_id, 'select'); }}
+                              >
+                                ✓
+                              </div>
+                              {/* Cross: deselect a matched image, reject a candidate for this cluster */}
+                              {(!item.matched || item.removable) && (
+                                <div
+                                  className="quick-feedback-btn-corner incorrect"
+                                  title={item.matched
+                                    ? `Deselect: take this image out of Cluster ${cluster.cluster_id} again`
+                                    : `Reject: hide this image from Cluster ${cluster.cluster_id}'s row`}
+                                  onClick={() => handleMatchAction(cluster.cluster_id, item.image_id, item.matched ? 'deselect' : 'reject')}
+                                >
+                                  ✗
+                                </div>
+                              )}
+
+                              <img
+                                src={getImageUrl(item.image_path)}
+                                alt={`Image ${item.image_id}`}
+                                className={`cluster-image ${item.matched ? 'correct-match' : ''}`}
+                                onError={handleImageError}
+                                onClick={() => openMatchItem(cluster, item)}
+                                style={{ cursor: 'pointer' }}
+                                title="Click to compare with the representative"
+                              />
+                            </div>
+                          ))}
+
+                          {/* Empty cells to maintain grid structure */}
+                          {Array.from({ length: 9 - rowItems.length }).map((_, idx) => (
+                            <div key={`empty-${idx}`} className="cluster-image-cell empty"></div>
+                          ))}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         ) : (
           /* Normal clustering display */
           <div className="clustering-content">
@@ -1467,6 +1761,45 @@ const Collage = () => {
                           </button>
                         </div>
                       </div>
+                    ) : matchMode ? (
+                      <div className="feedback-section">
+                        <p>
+                          {selectedMatch.matchItem?.matched
+                            ? `Matched to Cluster ${selectedMatch.clusterId}`
+                            : `Is this the individual of Cluster ${selectedMatch.clusterId}?`}
+                        </p>
+                        <div className="feedback-buttons">
+                          {selectedMatch.matchItem?.matched ? (
+                            <button
+                              className="feedback-button incorrect"
+                              disabled={matchBusy || !selectedMatch.matchItem.removable}
+                              title={selectedMatch.matchItem.removable
+                                ? 'Take this image out of the cluster again'
+                                : 'Other answers still link this image to the cluster'}
+                              onClick={() => matchDialogAction('deselect', false)}
+                            >
+                              Remove
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                className="feedback-button correct"
+                                disabled={matchBusy}
+                                onClick={() => matchDialogAction('select', false)}
+                              >
+                                Select
+                              </button>
+                              <button
+                                className="feedback-button incorrect"
+                                disabled={matchBusy}
+                                onClick={() => matchDialogAction('reject', true)}
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
                     ) : dialogFinalized ? (
                       <div className="feedback-submitted">
                         <p>This cluster is finalised; its members take no more answers.</p>
@@ -1522,7 +1855,9 @@ const Collage = () => {
                       <p className="key-hints">
                         {mergeMode
                           ? '← → previous / next representative · Y select · N deselect · Enter select and next · Esc close'
-                          : '← → previous / next image · Y yes · N no · Enter yes and next · Esc close'}
+                          : matchMode
+                            ? '← → previous / next image · Y select · N reject and next (on a matched image: remove and next) · Enter select and next · Esc close'
+                            : '← → previous / next image · Y yes · N no · Enter yes and next · Esc close'}
                       </p>
                     )}
                   </div>

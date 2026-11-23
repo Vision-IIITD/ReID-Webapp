@@ -1082,6 +1082,33 @@
   background-color: #c0392b;
 }
 
+/* Local ID Matching button in the header; "Exit Matching" reuses .cancel-merge-button */
+.local-match-button {
+  background-color: #16a085;
+  color: white;
+  border: none;
+  padding: 10px 20px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-weight: 500;
+  transition: background-color 0.3s ease;
+}
+
+.local-match-button:hover:not(:disabled) {
+  background-color: #138d75;
+}
+
+.local-match-button:disabled {
+  background-color: #95a5a6;
+  cursor: not-allowed;
+}
+
+/* Dialog buttons while a Local ID Matching request runs, or when a matched image cannot be removed */
+.feedback-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 /* Merge Mode Container */
 .merge-mode-container {
   width: 100%;
