@@ -66,6 +66,7 @@ const Collage = () => {
   // Download state
   const [isDownloadingImages, setIsDownloadingImages] = useState(false);
   const [isDownloadingRepresentatives, setIsDownloadingRepresentatives] = useState(false);
+  const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);   // the "Download" dropdown in the header
 
   // Merge clusters state
   const [mergeMode, setMergeMode] = useState(false);
@@ -223,6 +224,16 @@ const Collage = () => {
   const handleBackToUpload = () => {
     navigate('/');
   };
+
+  // The Download dropdown closes on a click anywhere outside it
+  useEffect(() => {
+    if (!downloadMenuOpen) return undefined;
+    const onMouseDown = (e) => {
+      if (!e.target.closest('.download-menu')) setDownloadMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [downloadMenuOpen]);
 
   const handleDownloadResults = async () => {
     try {
@@ -1174,47 +1185,55 @@ const Collage = () => {
               Exit Matching
             </button>
           )}
-          {clusteringMode && !mergeMode && !matchMode && (
-            <button
-              className="download-images-button"
-              onClick={handleDownloadImages}
-              disabled={isDownloadingImages}
-              title="Download all images by cluster folder: finalised clusters at the root, the rest under Nonfinalized/"
-            >
-              {isDownloadingImages ? (
-                <>
-                  <span className="button-spinner"></span>
-                  Preparing Download...
-                </>
-              ) : (
-                'Download Images (ZIP)'
-              )}
-            </button>
-          )}
-          {clusteringMode && !mergeMode && !matchMode && (
-            <button
-              className="download-images-button"
-              onClick={handleDownloadRepresentatives}
-              disabled={isDownloadingRepresentatives}
-              title="Download one original photo per finalised cluster (the representative)"
-            >
-              {isDownloadingRepresentatives ? (
-                <>
-                  <span className="button-spinner"></span>
-                  Preparing Download...
-                </>
-              ) : (
-                'Download Representatives (ZIP)'
-              )}
-            </button>
-          )}
           {clusteringMode && (
-            <button
-              className="download-results-button"
-              onClick={handleDownloadResults}
-            >
-              Download Metadata (JSON)
-            </button>
+            <div className="download-menu">
+              <button
+                className="download-images-button"
+                onClick={() => setDownloadMenuOpen(open => !open)}
+                disabled={isDownloadingImages || isDownloadingRepresentatives}
+                title="Download the images, the representatives or the metadata"
+              >
+                {isDownloadingImages || isDownloadingRepresentatives ? (
+                  <>
+                    <span className="button-spinner"></span>
+                    Preparing Download...
+                  </>
+                ) : (
+                  'Download ▾'
+                )}
+              </button>
+              {downloadMenuOpen && (
+                <div className="download-menu-list">
+                  {!mergeMode && !matchMode && (
+                    <button
+                      type="button"
+                      className="download-menu-item"
+                      onClick={() => { setDownloadMenuOpen(false); handleDownloadImages(); }}
+                      title="Download all images by cluster folder: finalised clusters at the root, the rest under Nonfinalized/"
+                    >
+                      Images (ZIP)
+                    </button>
+                  )}
+                  {!mergeMode && !matchMode && (
+                    <button
+                      type="button"
+                      className="download-menu-item"
+                      onClick={() => { setDownloadMenuOpen(false); handleDownloadRepresentatives(); }}
+                      title="Download one original photo per finalised cluster (the representative)"
+                    >
+                      Representatives (ZIP)
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="download-menu-item"
+                    onClick={() => { setDownloadMenuOpen(false); handleDownloadResults(); }}
+                  >
+                    Metadata (JSON)
+                  </button>
+                </div>
+              )}
+            </div>
           )}
           <button className="back-button" onClick={handleBackToUpload}>
             Back to Upload
