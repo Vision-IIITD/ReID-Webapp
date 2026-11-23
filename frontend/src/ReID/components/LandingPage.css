@@ -409,11 +409,3 @@
   color: #e74c3c;
   font-weight: 500;
 }
-
-/* Click hint for cropped images */
-.click-hint {
-  display: block;
-  font-size: 10px;
-  color: #3498db;
-  margin-top: 2px;
-}

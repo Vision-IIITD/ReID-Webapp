@@ -27,7 +27,6 @@ const CLUSTER_GENDERS = ['Male', 'Female', 'Lactating Female', 'Cub', 'Unknown']
 const Collage = () => {
   const location = useLocation();
   const navigate = useNavigate();
-  const [matchResults, setMatchResults] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
   const [processing, setProcessing] = useState(true);
@@ -42,7 +41,6 @@ const Collage = () => {
   const [selectedMatch, setSelectedMatch] = useState(null);
   const [dialogFeedbackSubmitted, setDialogFeedbackSubmitted] = useState(false);
   
-  const [feedbackHistory, setFeedbackHistory] = useState({});
   const [isChangingFeedback, setIsChangingFeedback] = useState(false);
 
   // Clustering mode state
@@ -132,18 +130,11 @@ const Collage = () => {
       if (data.processing_status === 'completed') {
         console.log("Processing complete, rendering results");
 
-        if (!data.clustering_mode && !data.clusters) {
-          // Matching mode
-          setMatchResults(data.results || []);
-        }
-
         setProcessing(false);
 
         // Fetch feedback data once processing is complete
         try {
-          const feedbackEndpoint = (data.clustering_mode || data.clusters)
-            ? `${API_BASE_URL}/reid/cluster-feedback?session_id=${sessionId}`
-            : `${API_BASE_URL}/reid/feedback?session_id=${sessionId}`;
+          const feedbackEndpoint = `${API_BASE_URL}/reid/cluster-feedback?session_id=${sessionId}`;
 
           const feedbackResponse = await apiFetch(feedbackEndpoint, {
             credentials: 'include'
@@ -157,18 +148,6 @@ const Collage = () => {
               const feedbackMap = feedbackRowsToMap(feedbackData.feedback || feedbackData);
               setClusterFeedback(feedbackMap);
               console.log("Loaded cluster feedback:", feedbackMap);
-            } else {
-              // Matching feedback
-              const feedbackMap = {};
-              const feedbackArray = Array.isArray(feedbackData) ? feedbackData : [];
-              feedbackArray.forEach(item => {
-                const key = `${item.query_image_id}:${item.gallery_image_id}`;
-                feedbackMap[key] = {
-                  id: item.id,
-                  isCorrect: item.is_correct
-                };
-              });
-              setFeedbackHistory(feedbackMap);
             }
           }
         } catch (err) {
@@ -180,11 +159,6 @@ const Collage = () => {
       } else {
         // Still processing - continue polling
         console.log(`Status: ${data.processing_status}, Progress: ${data.progress_percentage}%`);
-        
-        // Store partial results if available
-        if (data.results && data.results.length > 0) {
-          setMatchResults(data.results);
-        }
         
         // Continue polling if we haven't reached the limit
         if (pollingCount < 15000) { // Limit to 150 attempts (25 minutes with 10s interval)
@@ -236,9 +210,7 @@ const Collage = () => {
 
   const handleDownloadResults = async () => {
     try {
-      const endpoint = clusteringMode
-        ? `${API_BASE_URL}/reid/download-clustering-results/${sessionId}?iteration=${currentIteration}`
-        : `${API_BASE_URL}/reid/download/${sessionId}`;
+      const endpoint = `${API_BASE_URL}/reid/download-clustering-results/${sessionId}?iteration=${currentIteration}`;
 
       const res = await apiFetch(endpoint, {
         method: 'GET',
@@ -249,9 +221,7 @@ const Collage = () => {
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = clusteringMode
-        ? `clustering_results_${sessionId}_iter${currentIteration}.json`
-        : `reid_results_${sessionId}.zip`;
+      a.download = `clustering_results_${sessionId}_iter${currentIteration}.json`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -341,45 +311,6 @@ const Collage = () => {
       alert(`Failed to download representatives: ${error.message}`);
     } finally {
       setIsDownloadingRepresentatives(false);
-    }
-  };
-
-  const handleQuickFeedback = async (queryImageId, galleryImageId, isCorrect) => {
-    try {
-      const response = await apiFetch(`${API_BASE_URL}/reid/feedback`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        credentials: 'include',
-        body: JSON.stringify({
-          session_id: sessionId,
-          query_image_id: queryImageId,
-          gallery_image_id: galleryImageId,
-          is_correct: isCorrect
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error('Failed to submit feedback');
-      }
-
-      const data = await response.json();
-      const feedbackKey = `${queryImageId}:${galleryImageId}`;
-
-      // Update feedback history state
-      setFeedbackHistory(prev => ({
-        ...prev,
-        [feedbackKey]: {
-          id: data.id,
-          isCorrect: isCorrect
-        }
-      }));
-
-      console.log(`Feedback submitted: ${isCorrect ? 'Correct' : 'Incorrect'} match`);
-    } catch (error) {
-      console.error("Error submitting quick feedback:", error);
-      alert(`Error submitting feedback: ${error.message}`);
     }
   };
 
@@ -747,28 +678,7 @@ const Collage = () => {
   const handleImageError = (e) => {
     console.error('Image failed to load:', e.target.src);
     e.target.src = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjAwIiBoZWlnaHQ9IjIwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cmVjdCB3aWR0aD0iMjAwIiBoZWlnaHQ9IjIwMCIgZmlsbD0iI2VlZWVlZSIvPjx0ZXh0IHg9IjUwJSIgeT0iNTAlIiBmb250LWZhbWlseT0iQXJpYWwsIHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMjAiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGFsaWdubWVudC1iYXNlbGluZT0ibWlkZGxlIiBmaWxsPSIjOTk5OTk5Ij5JbWFnZSBOb3QgRm91bmQ8L3RleHQ+PC9zdmc+';
-    e.target.onerror = null; 
-  };
-
-  const getFeedbackForPair = (queryImageId, galleryImageId) => {
-    const key = `${queryImageId}:${galleryImageId}`;
-    return feedbackHistory[key];
-  };
-
-  const handleGalleryImageClick = (queryResult, match) => {
-    console.log("Gallery image clicked:", match);
-    
-    setSelectedMatch({
-      queryResult: queryResult,
-      match: match
-    });
-    
-    // Check if feedback already exists for this pair
-    const existingFeedback = getFeedbackForPair(queryResult.query_image_id, match.gallery_image_id);
-    setDialogFeedbackSubmitted(!!existingFeedback);
-    setIsChangingFeedback(false);
-    
-    setShowDialog(true);
+    e.target.onerror = null;
   };
 
   const handleFeedback = async (isCorrect) => {
@@ -788,40 +698,6 @@ const Collage = () => {
         setIsChangingFeedback(false);
         return;
       }
-
-      // Handle matching mode feedback
-      const response = await apiFetch(`${API_BASE_URL}/reid/feedback`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        credentials: 'include',
-        body: JSON.stringify({
-          session_id: sessionId,
-          query_image_id: selectedMatch.queryResult.query_image_id,
-          gallery_image_id: selectedMatch.match.gallery_image_id,
-          is_correct: isCorrect
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error('Failed to submit feedback');
-      }
-      
-      const data = await response.json();
-      const feedbackKey = `${selectedMatch.queryResult.query_image_id}:${selectedMatch.match.gallery_image_id}`;
-      
-      // Update feedback history state
-      setFeedbackHistory(prev => ({
-        ...prev,
-        [feedbackKey]: {
-          id: data.id,
-          isCorrect: isCorrect
-        }
-      }));
-      
-      setDialogFeedbackSubmitted(true);
-      setIsChangingFeedback(false);
     } catch (error) {
       console.error("Error submitting feedback:", error);
       alert(`Error submitting feedback: ${error.message}`);
@@ -933,7 +809,7 @@ const Collage = () => {
   // mode through the representatives shown for the cluster, in their order; Y / N answer (in merge
   // mode: pick / clear the merge target); Enter answers yes and steps on; Escape closes.
   useEffect(() => {
-    if (!showDialog || !selectedMatch || !selectedMatch.clusterMode || selectedMatch.showOriginal) return undefined;
+    if (!showDialog || !selectedMatch || !selectedMatch.clusterMode) return undefined;
 
     const cluster = clusterResults.find(c => c.cluster_id === selectedMatch.clusterId);
     if (!cluster) return undefined;
@@ -1030,9 +906,7 @@ const Collage = () => {
             <div className="progress-text">{progressPercentage}% Complete</div>
           </div>
           <p className="processing-details">
-            {matchResults.length > 0 ? 
-              `Partial results available. Processing ${processingStatus}...` :
-              'This may take several minutes depending on the number of images.'}
+            This may take several minutes depending on the number of images.
           </p>
           <button className="back-button" onClick={handleBackToUpload}>
             Back to Upload
@@ -1134,12 +1008,14 @@ const Collage = () => {
               )}
             </button>
           )}
-          <button
-            className="download-results-button"
-            onClick={handleDownloadResults}
-          >
-            {clusteringMode ? 'Download Metadata (JSON)' : 'Download Results'}
-          </button>
+          {clusteringMode && (
+            <button
+              className="download-results-button"
+              onClick={handleDownloadResults}
+            >
+              Download Metadata (JSON)
+            </button>
+          )}
           <button className="back-button" onClick={handleBackToUpload}>
             Back to Upload
           </button>
@@ -1476,110 +1352,10 @@ const Collage = () => {
           </div>
         )
       ) : (
-        /* Matching mode display */
-        matchResults.length === 0 ? (
+        /* Matching sessions: the old matching view is gone; Global ID Matching will replace it */
         <div className="no-results">
-          <p>No matching results found. Please try uploading different image sets.</p>
+          <p>Matching results are not available.</p>
         </div>
-      ) : (
-        <div className="collage-content">
-          {matchResults.map((resultRow, rowIndex) => (
-            <div key={`row-${rowIndex}`} className="result-row">
-              <div className="query-image-container">
-                {getImageUrl(resultRow.query_image) && (
-                  <div className="image-with-original">
-                    <img 
-                      src={getImageUrl(resultRow.query_image)} 
-                      alt={`Query ${rowIndex + 1}`} 
-                      className="query-image cropped-image"
-                      onError={handleImageError}
-                      onClick={() => {
-                        // Show original image in modal
-                        if (resultRow.original_image_path) {
-                          setSelectedMatch({
-                            queryResult: resultRow,
-                            match: null,
-                            showOriginal: true
-                          });
-                          setShowDialog(true);
-                        }
-                      }}
-                      style={{ cursor: resultRow.original_image_path ? 'pointer' : 'default' }}
-                    />
-                    <div className="image-label">
-                      Query Image (Cropped)
-                      {resultRow.original_image_path && <span className="click-hint">Click to see original</span>}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div className="gallery-matches">
-                {(resultRow.matches || [])
-                  .filter(match => getImageUrl(match.image_path)) 
-                  .map((match, matchIndex) => {
-                    const feedback = getFeedbackForPair(resultRow.query_image_id, match.gallery_image_id);
-                    
-                    return (
-                      <div key={`match-${rowIndex}-${matchIndex}`} className="gallery-image-container">
-                        {/* Quick feedback buttons - moved to corners */}
-                        <div 
-                          className={`quick-feedback-btn-corner correct ${feedback && feedback.isCorrect ? 'selected' : ''}`}
-                          title={feedback && feedback.isCorrect ? "Already marked as correct" : "Mark as correct match"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleQuickFeedback(resultRow.query_image_id, match.gallery_image_id, true);
-                          }}
-                        >
-                          ✓
-                        </div>
-                        <div 
-                          className={`quick-feedback-btn-corner incorrect ${feedback && !feedback.isCorrect ? 'selected' : ''}`}
-                          title={feedback && !feedback.isCorrect ? "Already marked as incorrect" : "Mark as incorrect match"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleQuickFeedback(resultRow.query_image_id, match.gallery_image_id, false);
-                          }}
-                        >
-                          ✗
-                        </div>
-                        
-                        <img 
-                          src={getImageUrl(match.image_path, match.session_id)} 
-                          alt={`Match ${matchIndex + 1}`} 
-                          className={`gallery-image cropped-image ${feedback ? (feedback.isCorrect ? 'correct-match' : 'incorrect-match') : ''}`}
-                          onError={handleImageError}
-                          onClick={() => handleGalleryImageClick(resultRow, match)}
-                        />
-                        
-                        <div className="match-info">
-                          <div className="match-score">Score: {match.score.toFixed(2)}</div>
-                          <div className="match-id">ID: {match.id || 'Unknown'}</div>
-                          {feedback && (
-                            <div className={`match-feedback ${feedback.isCorrect ? 'correct' : 'incorrect'}`}>
-                              {feedback.isCorrect ? '✓ Correct' : '✗ Incorrect'}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                  
-                {/* Show message when no matches are found */}
-                {(!resultRow.matches || resultRow.matches.length === 0) && (
-                  <div className="no-animals-detected">
-                    {/* <div className="no-detection-icon">🔍</div> */}
-                    <div className="no-detection-message">
-                      <h3>No animals detected</h3>
-                      <p>MegaDetector did not find any animals in this query image.</p>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-      )
     )}
 
     {showDialog && selectedMatch && (
@@ -1594,21 +1370,10 @@ const Collage = () => {
         >
           <div className="match-dialog">
             <div className="match-dialog-header">
-              <h2>{selectedMatch.showOriginal ? 'Original Query Image' : selectedMatch.clusterMode ? 'Compare With Representative Image': 'Compare Images'}</h2>
+              <h2>{selectedMatch.clusterMode ? 'Compare With Representative Image': 'Compare Images'}</h2>
               <button className="close-button" onClick={() => setShowDialog(false)}>×</button>
             </div>
             <div className="match-dialog-content">
-              {selectedMatch.showOriginal ? (
-                <div className="original-image-display">
-                  <img 
-                    src={getImageUrl(selectedMatch.queryResult.original_image_path)} 
-                    alt="Original Query" 
-                    onError={handleImageError}
-                    className="original-display-image"
-                  />
-                  <p>Original uploaded image before cropping</p>
-                </div>
-              ) : (
                 <>
                   {/* Cluster context info - Enhancement 1 */}
                   {selectedMatch.clusterMode && (
@@ -1711,21 +1476,10 @@ const Collage = () => {
                         <p>Your feedback:
                           <strong>
                             {(() => {
-                              // Check clustering mode or matching mode
-                              if (selectedMatch.clusterMode) {
-                                const currentFeedback = feedbackFor(clusterFeedback, selectedMatch.match.gallery_image_id, selectedMatch.medoidId);
-                                return currentFeedback ?
-                                  (currentFeedback.isCorrect ? 'This is a correct match' : 'This is an incorrect match') :
-                                  'No feedback given';
-                              } else {
-                                const currentFeedback = getFeedbackForPair(
-                                  selectedMatch.queryResult.query_image_id,
-                                  selectedMatch.match.gallery_image_id
-                                );
-                                return currentFeedback ?
-                                  (currentFeedback.isCorrect ? 'This is a correct match' : 'This is an incorrect match') :
-                                  'No feedback given';
-                              }
+                              const currentFeedback = feedbackFor(clusterFeedback, selectedMatch.match.gallery_image_id, selectedMatch.medoidId);
+                              return currentFeedback ?
+                                (currentFeedback.isCorrect ? 'This is a correct match' : 'This is an incorrect match') :
+                                'No feedback given';
                             })()}
                           </strong>
                         </p>
@@ -1773,7 +1527,6 @@ const Collage = () => {
                     )}
                   </div>
                 </>
-              )}
             </div>
           </div>
         </div>
