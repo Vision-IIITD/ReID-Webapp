@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 import zipfile
 import tarfile
@@ -49,6 +50,13 @@ GENDER_LETTER = {"Male": "M", "Female": "F", "Lactating Female": "L", "Cub": "C"
 # ranked candidates the listing sends per finalised cluster (the page shows the first few of them)
 LOCAL_MATCH_SOURCE = 'local_match'
 LOCAL_MATCH_CANDIDATES_SENT = 100
+
+# Local ID Matching lists the outliers from the medoid's camera station first. A camera-trap file name
+# starts with its camera code, "<station number><A|B>_" (23B_P322.jpg: station 23, camera B); both
+# cameras of a station count as that station. LOCAL_MATCH_SIDE_SENT: places each side of the list has,
+# the same station and the rest; a side with fewer leaves its places to the other
+CAMERA_CODE = re.compile(r'^(\d+)[AB]_')
+LOCAL_MATCH_SIDE_SENT = 50
 
 # Pipeline will be initialized per session with appropriate model
 
@@ -1688,6 +1696,7 @@ async def get_all_cluster_similarities(
 # latest iteration) and writes a must-link row to the medoid (source = LOCAL_MATCH_SOURCE); a deselect
 # reverses both. A reject only hides the outlier from that cluster's row (table local_match_rejections):
 # it writes no feedback row and constrains nothing. Nothing here writes a cannot-link or runs a recluster.
+# Within a cluster's list, the outliers photographed at the medoid's camera station come first (_station_of).
 
 def _local_match_guard(cur, session_id, user_id):
     """Checks shared by the Local ID Matching routes; returns the latest iteration.
@@ -1853,10 +1862,18 @@ def _unit_rows(features, rows):
     return block / np.maximum(np.linalg.norm(block, axis=1, keepdims=True), 1e-12)
 
 
+def _station_of(image_path):
+    """Station number from the camera code at the start of the file name
+    ("originals/query/23B_P322.jpg" -> 23), or None when the name does not start with one."""
+    match = CAMERA_CODE.match(os.path.basename(image_path or ''))
+    return int(match.group(1)) if match else None
+
+
 def _local_match_payload(cur, session_id, iteration, state, with_candidates):
     """What the page needs: per finalised cluster the images matched to it, the outliers a rule
     keeps out of its row and the outliers the user rejected for it; with `with_candidates` also
-    its ranked candidates and the display data of every listed image."""
+    its ranked candidates (outliers from the medoid's camera station first, then the rest, each by
+    falling similarity) and the display data of every listed image."""
     matched = {label: [] for label in state.final_labels}
     for image_id in sorted(state.placed):
         label = state.label_of.get(image_id, -1)
@@ -1882,6 +1899,9 @@ def _local_match_payload(cur, session_id, iteration, state, with_candidates):
     outliers = sorted(i for i, label in state.label_of.items() if label == -1 and i in id_to_idx)
     if features is not None and outliers:
         outlier_units = _unit_rows(features, [id_to_idx[i] for i in outliers])
+        # Camera station of every image, from its file name: outliers from the medoid's station are listed first
+        cur.execute("SELECT id, image_path FROM uploaded_images WHERE session_id = %s", (session_id,))
+        station_of = {image_id: _station_of(path) for image_id, path in cur.fetchall()}
         for label in state.final_labels:
             medoid_id = state.medoid_of[label]
             if medoid_id not in id_to_idx:
@@ -1890,6 +1910,8 @@ def _local_match_payload(cur, session_id, iteration, state, with_candidates):
             similarity = (outlier_units @ medoid_unit + 1) / 2          # the scale of similarity_to_medoid
             hidden = set(payload["blocked"].get(label, ())) | state.rejected.get(label, set())
             medoid_flank = state.flank_of.get(medoid_id)
+            station = station_of.get(medoid_id)                         # None: the medoid's file name carries no camera code
+            same, others = [], []                                       # the medoid's station / the rest, each by falling similarity
             for k in np.argsort(-similarity):
                 image_id = outliers[k]
                 flank = state.flank_of.get(image_id)
@@ -1897,9 +1919,17 @@ def _local_match_payload(cur, session_id, iteration, state, with_candidates):
                     continue                                            # never across flanks; an unknown flank is not filtered
                 if image_id in hidden:
                     continue
-                candidates[label].append([image_id, round(float(similarity[k]), 4)])
-                if len(candidates[label]) == LOCAL_MATCH_CANDIDATES_SENT:
+                entry = [image_id, round(float(similarity[k]), 4)]
+                if station is not None and station_of.get(image_id) == station:
+                    same.append(entry)
+                else:
+                    others.append(entry)
+                if len(others) >= LOCAL_MATCH_CANDIDATES_SENT and (
+                        station is None or len(same) >= LOCAL_MATCH_CANDIDATES_SENT):
                     break
+            # Same station first. Each side has LOCAL_MATCH_SIDE_SENT places; a side with fewer leaves the rest to the other
+            n_same = min(len(same), max(LOCAL_MATCH_SIDE_SENT, LOCAL_MATCH_CANDIDATES_SENT - len(others)))
+            candidates[label] = same[:n_same] + others[:LOCAL_MATCH_CANDIDATES_SENT - n_same]
 
     listed = sorted({c[0] for rows in candidates.values() for c in rows}
                     | {m["image_id"] for rows in matched.values() for m in rows})
@@ -1921,8 +1951,8 @@ def _local_match_payload(cur, session_id, iteration, state, with_candidates):
 @router.get("/local-match/{session_id}")
 async def get_local_match(session_id: str, user_id: int = Depends(get_current_user)):
     """Local ID Matching listing: for every finalised cluster of the latest iteration, the outliers
-    that may join it (same flank as the medoid, no rule against it), ranked by similarity to the
-    medoid, and the images already matched to it. Read-only."""
+    that may join it (same flank as the medoid, no rule against it), those from the medoid's camera
+    station first, ranked by similarity to the medoid, and the images already matched to it. Read-only."""
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
