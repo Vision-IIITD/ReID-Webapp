@@ -919,6 +919,83 @@ async def save_feedback(
         conn.close()
 
 
+class ClusterFeedbackUndoRequest(BaseModel):
+    session_id: str
+    image_id: int
+    medoid_id: int
+
+
+@router.post("/cluster-feedback-undo")
+async def undo_feedback(
+    request: ClusterFeedbackUndoRequest,
+    user_id: int = Depends(get_current_user)
+):
+    """Undo one answer the user gave in the round on screen: a second click on the lit tick or cross
+    in the results grid. Deletes exactly one cluster_feedback row, the one for this pair of images
+    (either direction), and only when it carries the latest iteration and source 'user'. Lock rows,
+    merge rows, Local ID Matching rows and answers of earlier rounds can never match. Anything but
+    exactly one matching row deletes nothing.
+
+    This is the only place that deletes an answer on its own. The statement is kept inside this route
+    on purpose, so that nothing else can call it. Returns the session's rows for the page to mirror."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT clustering_mode FROM reid_sessions WHERE id = %s AND user_id = %s",
+                (request.session_id, user_id)
+            )
+            session = cur.fetchone()
+            if not session:
+                raise HTTPException(status_code=403, detail="Access denied")
+            if not session[0]:
+                raise HTTPException(status_code=400, detail="Session is not in clustering mode")
+
+            _refuse_if_frozen(cur, request.session_id)
+            cur.execute("SELECT MAX(iteration) FROM cluster_assignments WHERE session_id = %s", (request.session_id,))
+            iteration = cur.fetchone()[0]
+            if iteration is None:
+                raise HTTPException(status_code=404, detail="No clustering results found")
+            # A finalised cluster takes no answers, so none is taken back either (the test save_feedback makes)
+            finalized = _finalized_labels(cur, request.session_id)
+            if finalized:
+                cur.execute("""
+                    SELECT cluster_label FROM cluster_assignments
+                    WHERE session_id = %s AND iteration = %s AND is_medoid = TRUE
+                      AND cluster_label = ANY(%s) AND image_id = %s
+                    LIMIT 1
+                """, (request.session_id, iteration, list(finalized), request.medoid_id))
+                hit = cur.fetchone()
+                if hit:
+                    raise HTTPException(status_code=400, detail=f"Cluster {hit[0]} is finalised and takes no more answers")
+
+            cur.execute("""
+                DELETE FROM cluster_feedback
+                WHERE session_id = %s AND iteration = %s AND COALESCE(source, 'user') = 'user'
+                  AND ((image_id = %s AND medoid_id = %s) OR (image_id = %s AND medoid_id = %s))
+                RETURNING is_correct
+            """, (request.session_id, iteration,
+                  request.image_id, request.medoid_id, request.medoid_id, request.image_id))
+            deleted = cur.fetchall()
+            if len(deleted) != 1:
+                conn.rollback()
+                raise HTTPException(status_code=409,
+                                    detail="No answer of this round to undo for this image; reload the page")
+            rows = _session_feedback_rows(cur, request.session_id)
+        conn.commit()
+        logger.info(f"Feedback undone: image {request.image_id} / medoid {request.medoid_id} of session "
+                    f"{request.session_id}, iteration {iteration} (was {'yes' if deleted[0][0] else 'no'})")
+        return {"undone": 1, "feedback": rows}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Undoing cluster feedback failed: {e}", exc_info=True)
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+
 class ClusterRepresentativeRequest(BaseModel):
     session_id: str
     cluster_label: int
