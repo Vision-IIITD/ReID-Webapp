@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import './Collage.css';
 import Header from "../../Common/Header.js";
@@ -55,6 +55,7 @@ const Collage = () => {
   const [clusterResults, setClusterResults] = useState([]);
   const [currentIteration, setCurrentIteration] = useState(0);
   const [clusterFeedback, setClusterFeedback] = useState({});  // {"imageId:medoidId": {imageId, medoidId, isCorrect}}
+  const answersInFlight = useRef(new Set());                   // "imageId:medoidId" of grid answers whose save / undo request is running
   const [clusterSummary, setClusterSummary] = useState(null);  // Summary stats from API
   const [finalized, setFinalized] = useState({});          // {cluster_label: gender | null}, mirrored from the server
   const [collapsed, setCollapsed] = useState(new Set());   // cluster numbers shown as one header line
@@ -398,6 +399,63 @@ const Collage = () => {
     }
   };
 
+  // Undo of one answer of this round: POST /reid/cluster-feedback-undo deletes that one row. The entry
+  // is taken out at once and the server's rows are mirrored; on failure it is put back.
+  // Called from handleGridAnswer only.
+  const undoClusterFeedback = async (imageId, medoidId) => {
+    const keys = [feedbackKey(imageId, medoidId), feedbackKey(medoidId, imageId)];
+    const previous = keys.map(k => clusterFeedback[k]);
+    setClusterFeedback(prev => {
+      const next = { ...prev };
+      keys.forEach(k => { delete next[k]; });
+      return next;
+    });
+    try {
+      const response = await apiFetch(`${API_BASE_URL}/reid/cluster-feedback-undo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, image_id: parseInt(imageId), medoid_id: medoidId })
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try { detail = (await response.json()).detail || detail; } catch (e) { /* keep status */ }
+        throw new Error(detail);
+      }
+      const data = await response.json();
+      setClusterFeedback(feedbackRowsToMap(data.feedback));
+    } catch (error) {
+      console.error('Undoing feedback failed:', error);
+      setClusterFeedback(prev => {
+        const next = { ...prev };
+        keys.forEach((k, i) => { if (previous[i]) next[k] = previous[i]; });
+        return next;
+      });
+      alert(`Could not undo your answer: ${error.message}`);
+    }
+  };
+
+  // Tick / cross in the results grid. A second click on the lit one undoes that answer, but only an
+  // answer the user gave in the round on screen (source 'user', this iteration). A lit tick or cross
+  // from an earlier round, or one the system wrote, is already applied: a click on it does nothing.
+  // Any other click saves the answer as before. While a pair's request runs, further clicks on that
+  // pair are ignored, so a double-click cannot save and undo in a race. The compare dialog and the
+  // keys do not come through here: there Y is always yes and N always no.
+  const handleGridAnswer = async (imageId, medoidId, isCorrect) => {
+    const key = feedbackKey(imageId, medoidId);
+    if (answersInFlight.current.has(key)) return;
+    const existing = feedbackFor(clusterFeedback, imageId, medoidId);
+    const sameAnswer = !!existing && existing.isCorrect === isCorrect;
+    const undoable = sameAnswer && existing.iteration === currentIteration && (existing.source ?? 'user') === 'user';
+    if (sameAnswer && !undoable) return;
+    answersInFlight.current.add(key);
+    try {
+      if (undoable) await undoClusterFeedback(imageId, medoidId);
+      else await handleClusterFeedback(imageId, medoidId, isCorrect);
+    } finally {
+      answersInFlight.current.delete(key);
+    }
+  };
+
   const handleRecluster = async () => {
     if (Object.values(clusterFeedback).filter(isPendingAnswer).length === 0 && !reclusterForLinked) {
       alert("Please provide some feedback first by marking images as correct (✓) or incorrect (✗)");
@@ -699,7 +757,7 @@ const Collage = () => {
 
   // ----- Local ID Matching -----
   // The server lists, per finalised cluster, the outliers that may join it (GET /reid/local-match).
-  // A tick places one (select), the cross on a matched image takes it out again (deselect), the cross
+  // A tick places one (select), a second click on its lit tick takes it out again (deselect), the cross
   // on a candidate hides it from that cluster's row (reject; no feedback row is written).
   const applyMatchSets = (data) => {
     setMatchMatched(data.matched || {});
@@ -808,7 +866,7 @@ const Collage = () => {
   };
 
   // One action on (cluster, image): 'select', 'deselect' or 'reject'. Clicks are ignored while a
-  // request runs, so a double-click on a matched image cannot deselect it and then reject it.
+  // request runs, so a double-click on a tick cannot select an image and deselect it again.
   // Returns true when the server applied it.
   const handleMatchAction = async (clusterId, imageId, action) => {
     if (matchBusy || !matchData) return false;
@@ -1498,24 +1556,27 @@ const Collage = () => {
 
                           {rowItems.map((item) => (
                             <div key={item.image_id} className="cluster-image-cell">
-                              {/* Tick: select a candidate (lit on a matched image) */}
+                              {/* Tick: select a candidate; a second click on the lit tick of a matched image deselects it */}
                               <div
                                 className={`quick-feedback-btn-corner correct ${item.matched ? 'selected' : ''}`}
-                                title={item.matched
-                                  ? `Matched to Cluster ${cluster.cluster_id}`
-                                  : `Select: place this image in Cluster ${cluster.cluster_id}`}
-                                onClick={() => { if (!item.matched) handleMatchAction(cluster.cluster_id, item.image_id, 'select'); }}
+                                title={!item.matched
+                                  ? `Select: place this image in Cluster ${cluster.cluster_id}`
+                                  : item.removable
+                                    ? `Matched to Cluster ${cluster.cluster_id}. Click again to deselect.`
+                                    : `Matched to Cluster ${cluster.cluster_id}. Cannot be deselected: other answers link it to the cluster.`}
+                                onClick={() => {
+                                  if (!item.matched) handleMatchAction(cluster.cluster_id, item.image_id, 'select');
+                                  else if (item.removable) handleMatchAction(cluster.cluster_id, item.image_id, 'deselect');
+                                }}
                               >
                                 ✓
                               </div>
-                              {/* Cross: deselect a matched image, reject a candidate for this cluster */}
-                              {(!item.matched || item.removable) && (
+                              {/* Cross: reject a candidate for this cluster. A matched image has none */}
+                              {!item.matched && (
                                 <div
                                   className="quick-feedback-btn-corner incorrect"
-                                  title={item.matched
-                                    ? `Deselect: take this image out of Cluster ${cluster.cluster_id} again`
-                                    : `Reject: hide this image from Cluster ${cluster.cluster_id}'s row`}
-                                  onClick={() => handleMatchAction(cluster.cluster_id, item.image_id, item.matched ? 'deselect' : 'reject')}
+                                  title={`Reject: hide this image from Cluster ${cluster.cluster_id}'s row`}
+                                  onClick={() => handleMatchAction(cluster.cluster_id, item.image_id, 'reject')}
                                 >
                                   ✗
                                 </div>
@@ -1670,7 +1731,7 @@ const Collage = () => {
                                   title={isOutlier
                                     ? "Merge this outlier into the cluster"
                                     : "Mark as correct (same individual as representative)"}
-                                  onClick={() => handleClusterFeedback(image.image_id, cluster.medoid_image_id, true)}
+                                  onClick={() => handleGridAnswer(image.image_id, cluster.medoid_image_id, true)}
                                 >
                                   ✓
                                 </div>
@@ -1679,7 +1740,7 @@ const Collage = () => {
                                   title={isOutlier
                                     ? "Reject this outlier from the cluster"
                                     : "Mark as incorrect (different individual)"}
-                                  onClick={() => handleClusterFeedback(image.image_id, cluster.medoid_image_id, false)}
+                                  onClick={() => handleGridAnswer(image.image_id, cluster.medoid_image_id, false)}
                                 >
                                   ✗
                                 </div>
