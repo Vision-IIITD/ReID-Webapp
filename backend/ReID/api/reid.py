@@ -453,6 +453,11 @@ async def get_results(session_id: str, user_id: int = Depends(get_current_user))
 
             total_outliers = total_images - total_images_in_clusters
 
+            # Outliers that "yes" answers tie to an image of some cluster: the next recluster moves them
+            # into it. The page asks for that recluster before an image download when Local ID Matching
+            # placed an image in this round.
+            linked_outliers = len(_linked_outliers(_LocalMatchState(cur, session_id, latest_iteration)))
+
             return {
                 "session_id": session_id,
                 "processing_status": status,
@@ -465,7 +470,8 @@ async def get_results(session_id: str, user_id: int = Depends(get_current_user))
                     "total_images": total_images,
                     "total_outliers": total_outliers,
                     "images_in_clusters": total_images_in_clusters,
-                    "finalized_clusters": sum(1 for c in clusters_list if c["is_finalized"])
+                    "finalized_clusters": sum(1 for c in clusters_list if c["is_finalized"]),
+                    "linked_outliers": linked_outliers
                 }
             }
 
@@ -1835,6 +1841,13 @@ class _LocalMatchState:
             if ids:
                 result[label] = ids
         return result
+
+
+def _linked_outliers(state):
+    """Outliers of the latest iteration whose "yes" chain holds an image of some cluster: the next
+    recluster moves them into it. `state` is a _LocalMatchState."""
+    return sorted(n for n, label in state.label_of.items()
+                  if label == -1 and state.chain(n) in state._clustered)
 
 
 def _local_match_features(cur, session_id):

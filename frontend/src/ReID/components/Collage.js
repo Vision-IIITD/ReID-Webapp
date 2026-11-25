@@ -259,13 +259,25 @@ const Collage = () => {
     }
   };
 
+  // A Local ID Matching select is applied when it is written, so it is not a pending answer. One case
+  // still needs a recluster: an outlier that earlier "yes" answers link to an image now placed in a
+  // cluster stays an outlier until then (summary.linked_outliers, counted by the server).
+  const linkedOutliers = clusterSummary?.linked_outliers ?? 0;
+  const reclusterForLinked = linkedOutliers > 0
+    && Object.values(clusterFeedback).some(f => f.iteration === currentIteration && f.source === 'local_match');
+
   // Answers given in the round on screen are not reflected in the clustering until a Recluster
   // (a "no" in particular leaves the image in its cluster folder). Refuse the image downloads until then.
   const blockIfFeedbackPending = () => {
     const pending = Object.values(clusterFeedback).filter(f => f.iteration === currentIteration && isPendingAnswer(f)).length;
-    if (pending === 0) return false;
-    alert(`You have ${pending} answer${pending === 1 ? '' : 's'} from this round that the clustering does not reflect yet. ` +
-          `Click "Re-cluster with Feedback" first, then download.`);
+    if (pending === 0 && !reclusterForLinked) return false;
+    if (pending > 0) {
+      alert(`You have ${pending} answer${pending === 1 ? '' : 's'} from this round that the clustering does not reflect yet. ` +
+            `Click "Re-cluster with Feedback" first, then download.`);
+    } else {
+      alert(`${linkedOutliers} outlier${linkedOutliers === 1 ? ' is' : 's are'} linked by earlier answers to an image now placed in a cluster. ` +
+            `Click "Re-cluster with Feedback" first, then download.`);
+    }
     return true;
   };
 
@@ -378,7 +390,7 @@ const Collage = () => {
   };
 
   const handleRecluster = async () => {
-    if (Object.values(clusterFeedback).filter(isPendingAnswer).length === 0) {
+    if (Object.values(clusterFeedback).filter(isPendingAnswer).length === 0 && !reclusterForLinked) {
       alert("Please provide some feedback first by marking images as correct (✓) or incorrect (✗)");
       return;
     }
@@ -1654,7 +1666,7 @@ const Collage = () => {
             })}
 
             {/* Re-cluster button */}
-            {userAnswerCount > 0 && (
+            {(userAnswerCount > 0 || reclusterForLinked) && (
               <button
                 className="recluster-button"
                 onClick={handleRecluster}
