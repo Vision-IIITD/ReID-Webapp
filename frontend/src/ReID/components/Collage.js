@@ -58,6 +58,8 @@ const Collage = () => {
   const [clusterSummary, setClusterSummary] = useState(null);  // Summary stats from API
   const [finalized, setFinalized] = useState({});          // {cluster_label: gender | null}, mirrored from the server
   const [collapsed, setCollapsed] = useState(new Set());   // cluster numbers shown as one header line
+  const [frozen, setFrozen] = useState(null);              // null, or { firstLabel } once the identities are frozen
+  const [isFreezing, setIsFreezing] = useState(false);     // a Freeze request is running
 
   // Pagination state - per cluster pagination for large clusters
   const [clusterImagePage, setClusterImagePage] = useState({});  // {clusterId: currentPage}
@@ -127,7 +129,14 @@ const Collage = () => {
           const fin = {};
           (data.clusters || []).forEach(c => { if (c.is_finalized) fin[c.cluster_id] = c.gender ?? null; });
           setFinalized(fin);
-          setCollapsed(new Set(Object.keys(fin).map(Number)));
+          // Frozen session: the clusters numbered frozen_first_label or above are the new identities,
+          // and they arrive minimised as well
+          const firstNew = data.frozen ? data.frozen_first_label : null;
+          setFrozen(data.frozen ? { firstLabel: firstNew } : null);
+          const newIds = firstNew === null
+            ? []
+            : (data.clusters || []).filter(c => c.cluster_id >= firstNew).map(c => c.cluster_id);
+          setCollapsed(new Set([...Object.keys(fin).map(Number), ...newIds]));
 
           // Initialize pagination for each cluster (page 1 by default)
           if (data.clusters) {
@@ -739,6 +748,45 @@ const Collage = () => {
     await fetchResults();
   };
 
+  // "Freeze the Identities": every outlier no cluster claims becomes an identity of its own, and the
+  // session is closed for answers, reclustering, merging and matching. The first call only counts
+  // (confirm: false), for the confirm text; the second one does it. There is no undo.
+  const handleFreeze = async () => {
+    if (isFreezing || matchBusy) return;
+    const call = async (confirm) => {
+      const response = await apiFetch(`${API_BASE_URL}/reid/freeze-identities`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, confirm })
+      });
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try { detail = (await response.json()).detail || detail; } catch (e) { /* keep status */ }
+        throw new Error(detail);
+      }
+      return response.json();
+    };
+    setIsFreezing(true);
+    try {
+      const preview = await call(false);
+      const named = preview.outliers - preview.skipped;
+      const text = `Freeze the identities of this session?\n\n`
+        + `${named} outlier${named === 1 ? '' : 's'} become ${preview.identities} new identit${preview.identities === 1 ? 'y' : 'ies'}`
+        + ` (${preview.groups} of them groups linked by earlier answers).\n`
+        + `${preview.skipped} skipped: linked to a cluster or contradictory; they stay under Unknowns.\n\n`
+        + `After this the session takes no more answers, reclustering, merging or matching.\n`
+        + `This cannot be undone.`;
+      if (!window.confirm(text)) return;
+      await call(true);
+      await handleExitMatchMode();
+    } catch (error) {
+      console.error('Freezing the identities failed:', error);
+      alert(`Freeze the Identities: ${error.message}`);
+    } finally {
+      setIsFreezing(false);
+    }
+  };
+
   // A cluster's candidates still open: not kept out by a rule, not rejected for this cluster. An image
   // placed in any cluster is taken out of every list when it is placed (handleMatchAction).
   const matchOpenCandidates = (clusterId) => {
@@ -1015,7 +1063,7 @@ const Collage = () => {
     };
 
     // A finalised cluster takes no answers from the keyboard either; arrows still walk its images
-    const locked = !mergeMode && (cluster.cluster_id in finalized);
+    const locked = !mergeMode && ((cluster.cluster_id in finalized) || !!frozen);
     const answerYes = () => { if (locked) return; mergeMode ? selectMergeTarget(cluster.cluster_id, selectedMatch.mergeRep) : handleFeedback(true); };
     const answerNo = () => { if (locked) return; mergeMode ? deselectMergeTarget(cluster.cluster_id, selectedMatch.mergeRep) : handleFeedback(false); };
     const openIsMatched = !!selectedMatch.matchItem?.matched;   // Local ID Matching: the open image is already matched
@@ -1047,7 +1095,7 @@ const Collage = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showDialog, selectedMatch, clusterResults, clusterFeedback, mergeMode, allClusterSimilarities, mergeTargets, sourceCluster, finalized, matchMode, matchData, matchMatched, matchBlocked, matchRejected, matchBusy]);   // eslint-disable-line react-hooks/exhaustive-deps
+  }, [showDialog, selectedMatch, clusterResults, clusterFeedback, mergeMode, allClusterSimilarities, mergeTargets, sourceCluster, finalized, matchMode, matchData, matchMatched, matchBlocked, matchRejected, matchBusy, frozen]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Images the reviewer rejected (CL) in the previous iteration, highlighted in purple wherever they
   // now sit, so a moved image is recognisable. Rows keep the iteration they were given in.
@@ -1059,6 +1107,10 @@ const Collage = () => {
   // Lock rows written by finalising a cluster, and the must-links of Local ID Matching, are not pending
   // answers: they enable nothing and block nothing
   const userAnswerCount = Object.values(clusterFeedback).filter(isPendingAnswer).length;
+  // Frozen session: the clusters Freeze created (numbered frozen.firstLabel or above). The server sorts
+  // clusters by number, so they come after all the others and the first of them is the lowest
+  const newIdentities = frozen ? clusterResults.filter(c => c.cluster_id >= frozen.firstLabel) : [];
+  const firstNewIdentity = newIdentities.length ? newIdentities[0].cluster_id : null;
 
   // Dialog, clustering results only: the open image may become the representative when it is in
   // the medoid's must-link component and is neither the medoid nor the current representative.
@@ -1138,7 +1190,17 @@ const Collage = () => {
       <Header activeLink="home" showNotification={false} />
       <div className="collage-header">
         <div className="header-content">
-          <h1>{clusteringMode ? `Clustering Results - Iteration ${currentIteration}` : 'Re-Identification Results'}</h1>
+          <h1>
+            {clusteringMode ? `Clustering Results - Iteration ${currentIteration}` : 'Re-Identification Results'}
+            {frozen && (
+              <span
+                className="frozen-badge"
+                title="The identities are frozen. Answers, reclustering, merging and matching are disabled."
+              >
+                identities frozen
+              </span>
+            )}
+          </h1>
           {clusteringMode && clusterSummary && (
             <div className="clustering-summary">
               <span className="stat-item">
@@ -1160,7 +1222,7 @@ const Collage = () => {
           )}
         </div>
         <div className="action-buttons">
-          {clusteringMode && !mergeMode && !matchMode && (
+          {clusteringMode && !mergeMode && !matchMode && !frozen && (
             <button
               className="merge-clusters-button"
               onClick={handleMergeMode}
@@ -1178,7 +1240,7 @@ const Collage = () => {
               Cancel Merge
             </button>
           )}
-          {clusteringMode && !mergeMode && !matchMode && (
+          {clusteringMode && !mergeMode && !matchMode && !frozen && (
             <button
               className="local-match-button"
               onClick={handleMatchMode}
@@ -1195,6 +1257,16 @@ const Collage = () => {
               title="Back to the clustering results"
             >
               Exit Matching
+            </button>
+          )}
+          {clusteringMode && matchMode && (
+            <button
+              className="freeze-button"
+              onClick={handleFreeze}
+              disabled={isFreezing || matchBusy}
+              title="Assign an identity to each remaining outlier and lock the session"
+            >
+              {isFreezing ? 'Freezing...' : 'Freeze the Identities'}
             </button>
           )}
           {clusteringMode && (
@@ -1479,6 +1551,14 @@ const Collage = () => {
             {clusterResults.map((cluster) => {
               const isFinal = cluster.cluster_id in finalized;
               const isCollapsed = collapsed.has(cluster.cluster_id);
+              // Frozen session: one line before the first of the new identities (they have the highest numbers)
+              const separator = cluster.cluster_id === firstNewIdentity
+                ? (
+                  <div key="new-identities" className="new-identities-heading">
+                    New identities from Freeze ({newIdentities.length}): outliers no cluster claimed. Expand one, tick to finalise, then set its gender.
+                  </div>
+                )
+                : null;
               const header = (
                 <div className="cluster-header">
                   <button
@@ -1496,18 +1576,18 @@ const Collage = () => {
                 </div>
               );
               if (isCollapsed) {
-                return <div key={`cluster-${cluster.cluster_id}`} className="cluster-card collapsed">{header}</div>;
+                return [separator, <div key={`cluster-${cluster.cluster_id}`} className="cluster-card collapsed">{header}</div>];
               }
               const { images: paginatedImages, totalPages, currentPage, totalImages } = getPaginatedClusterImages(cluster);
               const representativeImage = representativeOf(cluster);
 
-              return (
+              return [separator, (
                 <div key={`cluster-${cluster.cluster_id}`} className="cluster-card">
                   {header}
 
                   <div className="cluster-images-grid">
                     {/* Display images in rows of 10 (medoid + 9 images) */}
-                    {Array.from({ length: Math.ceil(paginatedImages.length / 9) }).map((_, rowIndex) => {
+                    {Array.from({ length: Math.ceil(paginatedImages.length / 9) || 1 }).map((_, rowIndex) => {
                       const startIdx = rowIndex * 9;
                       const rowImages = paginatedImages.slice(startIdx, startIdx + 9);
 
@@ -1583,7 +1663,7 @@ const Collage = () => {
                                 {/* Outlier badge */}
                                 {isOutlier && <span className="outlier-badge">Suggested</span>}
 
-                                {!isFinal && (<>
+                                {!isFinal && !frozen && (<>
                                 {/* Feedback buttons */}
                                 <div
                                   className={`quick-feedback-btn-corner correct ${isRelevantFeedback && feedback.isCorrect ? 'selected' : ''}`}
@@ -1662,11 +1742,11 @@ const Collage = () => {
                     </div>
                   )}
                 </div>
-              );
+              )];
             })}
 
-            {/* Re-cluster button */}
-            {(userAnswerCount > 0 || reclusterForLinked) && (
+            {/* Re-cluster button (a frozen session cannot recluster) */}
+            {!frozen && (userAnswerCount > 0 || reclusterForLinked) && (
               <button
                 className="recluster-button"
                 onClick={handleRecluster}
@@ -1830,6 +1910,10 @@ const Collage = () => {
                             </>
                           )}
                         </div>
+                      </div>
+                    ) : frozen ? (
+                      <div className="feedback-submitted">
+                        <p>The identities are frozen; no more answers.</p>
                       </div>
                     ) : dialogFinalized ? (
                       <div className="feedback-submitted">
