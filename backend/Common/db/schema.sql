@@ -36,7 +36,12 @@ CREATE TABLE IF NOT EXISTS reid_sessions (
     processing_status VARCHAR(50) DEFAULT 'uploading', -- uploading, processing, completed, failed
     progress_percentage INTEGER DEFAULT 0,
     feature_model VARCHAR(50) DEFAULT 'megadescriptor', -- 'megadescriptor' or 'miewid'
-    clustering_mode BOOLEAN DEFAULT false -- true for clustering, false for query-gallery matching
+    clustering_mode BOOLEAN DEFAULT false, -- true for clustering, false for query-gallery matching
+    -- Freeze the Identities (POST /reid/freeze-identities). frozen_at: NULL = not frozen; a frozen session
+    -- takes no answers, recluster, merge or Local ID Matching. frozen_first_label: the first cluster number
+    -- Freeze handed out; clusters numbered at or above it are the new identities
+    frozen_at TIMESTAMP,
+    frozen_first_label INTEGER
 );
 
 -- Stores original uploaded images (query or gallery sets)

@@ -317,14 +317,15 @@ async def get_results(session_id: str, user_id: int = Depends(get_current_user))
     with conn.cursor() as cur:
         # Check session and detect mode
         cur.execute(
-            "SELECT processing_status, progress_percentage, clustering_mode FROM reid_sessions WHERE id = %s AND user_id = %s",
+            "SELECT processing_status, progress_percentage, clustering_mode, frozen_at, frozen_first_label "
+            "FROM reid_sessions WHERE id = %s AND user_id = %s",
             (session_id, user_id)
         )
         session_data = cur.fetchone()
         if not session_data:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        status, progress, is_clustering = session_data
+        status, progress, is_clustering, frozen_at, frozen_first_label = session_data
 
         # If clustering mode, return clustering results
         if is_clustering:
@@ -407,7 +408,10 @@ async def get_results(session_id: str, user_id: int = Depends(get_current_user))
 
                 clusters[effective_cluster]["images"].append(image_data)
 
-            clusters = {k:v for k, v in clusters.items() if len(v['images']) > 1} # filtering out potential clusters with just one image
+            # A cluster with a single image is left out, except the identities Freeze created
+            # (numbered frozen_first_label or above): those are shown, one image or not
+            clusters = {k: v for k, v in clusters.items()
+                        if len(v['images']) > 1 or (frozen_first_label is not None and k >= frozen_first_label)}
 
             # Visual representative per cluster (the user's choice while valid, else the medoid) and,
             # per member, whether it may be chosen: in the medoid's must-link component.
@@ -464,6 +468,8 @@ async def get_results(session_id: str, user_id: int = Depends(get_current_user))
                 "progress_percentage": progress,
                 "clustering_mode": True,
                 "iteration": latest_iteration,
+                "frozen": frozen_at is not None,                 # identities frozen (POST /freeze-identities)
+                "frozen_first_label": frozen_first_label,        # clusters numbered at or above it are the new identities
                 "clusters": clusters_list,
                 "summary": {
                     "total_clusters": total_clusters,
@@ -798,6 +804,19 @@ def _finalized_labels(cur, session_id):
     return dict(cur.fetchall())
 
 
+def _refuse_if_frozen(cur, session_id):
+    """409 when the session's identities are frozen (POST /freeze-identities sets reid_sessions.frozen_at).
+    A frozen session takes no more answers, reclustering, merging or Local ID Matching; finalising,
+    gender, the chosen representative and the downloads stay available."""
+    cur.execute("SELECT frozen_at FROM reid_sessions WHERE id = %s", (session_id,))
+    row = cur.fetchone()
+    if row and row[0] is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="The identities of this session are frozen; it takes no more answers, reclustering, merging or matching"
+        )
+
+
 def _representatives(cur, session_id, iteration):
     """Visual representative of every cluster of `iteration`: the user's choice
     (cluster_representatives) while it is a regular member of that cluster number and in the
@@ -871,6 +890,7 @@ async def save_feedback(
             if not session[0]:
                 raise HTTPException(status_code=400, detail="Session is not in clustering mode")
 
+            _refuse_if_frozen(cur, request.session_id)
             cur.execute("SELECT MAX(iteration) FROM cluster_assignments WHERE session_id = %s", (request.session_id,))
             iteration = cur.fetchone()[0] or 0
             # A finalised cluster takes no more answers: its members are locked (POST /finalize-cluster).
@@ -1158,6 +1178,8 @@ async def refine_clustering(
             if not session[1]:
                 raise HTTPException(status_code=400, detail="Session is not in clustering mode")
 
+            _refuse_if_frozen(cur, request.session_id)
+
             # Get latest iteration
             cur.execute("""
                 SELECT MAX(iteration) FROM cluster_assignments WHERE session_id = %s
@@ -1344,6 +1366,7 @@ async def merge_clusters(
             if not session[1]:
                 raise HTTPException(status_code=400, detail="Session is not in clustering mode")
 
+            _refuse_if_frozen(cur, request.session_id)
             labels = list(dict.fromkeys(request.cluster_ids))   # order kept, duplicates dropped
             if len(labels) < 2:
                 raise HTTPException(status_code=400, detail="Select at least two clusters to merge")
@@ -1707,7 +1730,7 @@ async def get_all_cluster_similarities(
 def _local_match_guard(cur, session_id, user_id):
     """Checks shared by the Local ID Matching routes; returns the latest iteration.
 
-    The session must be the user's, in clustering mode and not mid-recluster, and its latest
+    The session must be the user's, in clustering mode, not mid-recluster and not frozen, and its latest
     iteration must hold no suggestion rows: a session last reclustered while outlier suggestions
     were still generated shows them with a tick, and that tick could tie an image placed here to a
     second cluster. One recluster removes them."""
@@ -1722,6 +1745,7 @@ def _local_match_guard(cur, session_id, user_id):
         raise HTTPException(status_code=400, detail="Session is not in clustering mode")
     if session[1] != 'completed':
         raise HTTPException(status_code=409, detail="The session is being processed; try again when it has finished")
+    _refuse_if_frozen(cur, session_id)
     cur.execute("SELECT MAX(iteration) FROM cluster_assignments WHERE session_id = %s", (session_id,))
     iteration = cur.fetchone()[0]
     if iteration is None:
@@ -2110,6 +2134,124 @@ async def post_local_match(request: LocalMatchRequest, user_id: int = Depends(ge
         conn.close()
 
 
+# ========== FREEZE THE IDENTITIES ==========
+# The last step of a session: the outliers no cluster claims become identities of their own, and the
+# session is closed for answers, reclustering, merging and Local ID Matching. There is no undo.
+
+class FreezeRequest(BaseModel):
+    session_id: str
+    confirm: bool = False    # false: only count what a freeze would do; true: do it
+
+
+@router.post("/freeze-identities")
+async def freeze_identities(request: FreezeRequest, user_id: int = Depends(get_current_user)):
+    """Freeze the identities of a session: every outlier of the latest iteration that no cluster
+    claims gets a new cluster number, one per "yes" chain of outliers (an outlier with no "yes" is a
+    chain of one). The numbers are written into the latest iteration in place, above every number the
+    session has stored; the new clusters are not finalised. A chain that already holds an image of a
+    cluster, or holds a "no" between two of its own images, is skipped: its images stay outliers.
+
+    Refused while answers of the round are not reclustered, and while Local ID Matching placed an
+    image this round and an outlier is linked to a cluster: recluster first. With confirm = false
+    nothing is written and the counts are returned, for the page's confirm text. Afterwards the
+    session takes no answers, recluster, merge or matching (_refuse_if_frozen)."""
+    session_id = request.session_id
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            iteration = _local_match_guard(cur, session_id, user_id)     # also refuses a frozen session
+            state = _LocalMatchState(cur, session_id, iteration)
+
+            # Answers of this round that no recluster has applied yet
+            cur.execute("""
+                SELECT COUNT(*) FILTER (WHERE COALESCE(source, 'user') NOT IN ('finalize', %s)),
+                       COUNT(*) FILTER (WHERE source = %s)
+                FROM cluster_feedback WHERE session_id = %s AND iteration = %s
+            """, (LOCAL_MATCH_SOURCE, LOCAL_MATCH_SOURCE, session_id, iteration))
+            pending, placed_this_round = cur.fetchone()
+            if pending:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{pending} answer(s) of this round are not reclustered yet. Recluster first, then freeze."
+                )
+            linked = _linked_outliers(state)
+            if placed_this_round and linked:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{len(linked)} outlier(s) are linked by earlier answers to an image now placed in a cluster. "
+                           f"Recluster first, then freeze."
+                )
+
+            # Outliers by chain. A chain with a "no" between two of its own images contradicts itself
+            split = {state.chain(a) for a, b, ok, _ in state.rows if not ok and state.chain(a) == state.chain(b)}
+            chains, skipped = {}, 0
+            for image_id in sorted(n for n, label in state.label_of.items() if label == -1):
+                chain = state.chain(image_id)
+                if chain in state._clustered or chain in split:
+                    skipped += 1
+                else:
+                    chains.setdefault(chain, []).append(image_id)
+            groups = sorted(chains.values(), key=lambda members: members[0])   # numbered by lowest image id
+            counts = {
+                "outliers": sum(len(members) for members in groups) + skipped,
+                "identities": len(groups),
+                "groups": sum(1 for members in groups if len(members) > 1),
+                "skipped": skipped
+            }
+            if not request.confirm:
+                return {"frozen": False, **counts}
+
+            # Fresh numbers start above everything the session has stored, as in stabilise_labels
+            cur.execute("SELECT COALESCE(MAX(cluster_label), -1) + 1 FROM cluster_assignments WHERE session_id = %s",
+                        (session_id,))
+            first_label = int(cur.fetchone()[0])
+
+            features, id_to_idx = _local_match_features(cur, session_id)
+            changed = 0
+            for number, members in enumerate(groups, first_label):
+                # Representative: the image closest to the others (the medoid rule); a single is its own
+                medoid_id, similarity_of = members[0], {}
+                if len(members) > 1 and features is not None and all(i in id_to_idx for i in members):
+                    units = _unit_rows(features, [id_to_idx[i] for i in members])
+                    cosine = units @ units.T
+                    at = int(np.argmax(cosine.sum(axis=1)))
+                    medoid_id = members[at]
+                    similarity_of = {i: float((cosine[at, k] + 1) / 2) for k, i in enumerate(members)}
+                for image_id in members:
+                    is_medoid = image_id == medoid_id
+                    cur.execute("""
+                        UPDATE cluster_assignments SET cluster_label = %s, is_medoid = %s, similarity_to_medoid = %s
+                        WHERE session_id = %s AND iteration = %s AND image_id = %s
+                          AND NOT COALESCE(is_outlier_suggestion, FALSE) AND cluster_label = -1
+                    """, (number, is_medoid, None if is_medoid else similarity_of.get(image_id),
+                          session_id, iteration, image_id))
+                    changed += cur.rowcount
+            if changed != sum(len(members) for members in groups):
+                conn.rollback()
+                raise HTTPException(status_code=409,
+                                    detail="The session changed meanwhile; reload the page and freeze again")
+            cur.execute("""
+                UPDATE reid_sessions SET frozen_at = NOW(), frozen_first_label = %s
+                WHERE id = %s AND frozen_at IS NULL
+            """, (first_label, session_id))
+            if cur.rowcount != 1:
+                conn.rollback()
+                raise HTTPException(status_code=409, detail="The identities of this session are already frozen")
+            conn.commit()
+            logger.info(f"Freeze: session {session_id} frozen at iteration {iteration}: {counts['outliers']} outliers -> "
+                        f"{counts['identities']} new identities ({counts['groups']} groups) from number {first_label}, "
+                        f"{counts['skipped']} skipped")
+            return {"frozen": True, "first_label": first_label, **counts}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Freezing identities failed: {e}", exc_info=True)
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        conn.close()
+
+
 @router.get("/download-clustering-results/{session_id}")
 async def download_clustering_results(
     session_id: str,
@@ -2185,7 +2327,12 @@ async def download_clustering_results(
                         "path": image_path
                     })
             
-            clusters = {k:v for k, v in clusters.items() if len(v['images'])> 1}
+            # A cluster with a single image is left out, except the identities Freeze created
+            # (numbered frozen_first_label or above)
+            cur.execute("SELECT frozen_first_label FROM reid_sessions WHERE id = %s", (session_id,))
+            frozen_first_label = cur.fetchone()[0]
+            clusters = {k: v for k, v in clusters.items()
+                        if len(v['images']) > 1 or (frozen_first_label is not None and k >= frozen_first_label)}
 
             result = {
                 "session_id": session_id,
