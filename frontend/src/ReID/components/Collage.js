@@ -331,7 +331,7 @@ const Collage = () => {
     }
   };
 
-  // One original photo per finalised cluster (the representative), flat zip, Tiger_<cluster>_<G>_<L|R>_<file> (gender letter, medoid flank)
+  // One original photo per finalised cluster (the representative), flat zip, Tiger_<cluster>_<G>_<Left|Right>_<file> (gender letter, medoid flank)
   const handleDownloadRepresentatives = async () => {
     if (blockIfFeedbackPending()) return;
     if ((clusterSummary?.finalized_clusters ?? 0) === 0) {

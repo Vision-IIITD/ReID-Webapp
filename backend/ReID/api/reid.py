@@ -34,15 +34,15 @@ router = APIRouter()
 
 MAX_FILE_SIZE = 1 * 1024 * 1024 * 1024  # 1 GB , to limit the file size upload
 
-# Letter the image downloads append to a cluster's folder (Tiger_<n>_L/) and representative file
-# prefix (Tiger_<n>_L_<file>), from the computed medoid's flank: the flank the suggestion filter
+# Word the image downloads append to a cluster's folder (Tiger_<n>_Left/) and representative file
+# prefix (Tiger_<n>_Left_<file>), from the computed medoid's flank: the flank the suggestion filter
 # and the merge view already treat as the cluster's. NULL flank -> no suffix.
-FLANK_LETTER = {"left": "L", "right": "R"}
+FLANK_LETTER = {"left": "Left", "right": "Right"}
 
 # Labels a finalised cluster may carry in finalized_clusters.gender (POST /cluster-gender); NULL = not set
 CLUSTER_GENDERS = ["Male", "Female", "Lactating Female", "Cub", "Unknown"]
 
-# Letter after the cluster number in download names (Tiger_<n>_<G>_<L|R>), from finalized_clusters.gender;
+# Letter after the cluster number in download names (Tiger_<n>_<G>_<Left|Right>), from finalized_clusters.gender;
 # no gender (unset, or cluster not finalised) -> no letter
 GENDER_LETTER = {"Male": "M", "Female": "F", "Lactating Female": "L", "Cub": "C", "Unknown": "U"}
 
@@ -851,8 +851,8 @@ def _representatives(cur, session_id, iteration):
 
 
 def _cluster_dir_names(cur, session_id, iteration):
-    """{cluster_label: "Tiger_<n>[_<G>][_<L|R>]"} for the clusters of `iteration`: G the finalised cluster's
-    gender letter (GENDER_LETTER; none when unset or not finalised), L|R the computed medoid's flank
+    """{cluster_label: "Tiger_<n>[_<G>][_<Left|Right>]"} for the clusters of `iteration`: G the finalised cluster's
+    gender letter (GENDER_LETTER; none when unset or not finalised), Left|Right the computed medoid's flank
     (FLANK_LETTER; none when the flank is NULL).
     Shared by the two image downloads, so folder names and representative file prefixes agree."""
     genders = _finalized_labels(cur, session_id)
@@ -2450,8 +2450,8 @@ async def download_clustering_images(
     Download clustering results as ZIP with original images organized by cluster directories.
 
     Structure:
-    - Tiger_<n>_<G>_<L|R>/ per finalised cluster: G the gender letter (M F L C U, omitted when unset),
-      L|R the medoid's flank (omitted when it has none, e.g. non-tiger species); the same naming for
+    - Tiger_<n>_<G>_<Left|Right>/ per finalised cluster: G the gender letter (M F L C U, omitted when unset),
+      Left|Right the medoid's flank (omitted when it has none, e.g. non-tiger species); the same naming for
       the other clusters, nested under Nonfinalized/ (never a gender letter there)
     - Unknowns/ for outliers, No_detection/ for uploads without an animal
     - manifest.json with metadata
@@ -2498,7 +2498,7 @@ async def download_clustering_images(
             rows = cur.fetchall()
             confirmed = confirmed_suggestions(cur, session_id, iteration)
             no_detection = _no_detection_images(cur, session_id)
-            dir_names = _cluster_dir_names(cur, session_id, iteration)   # Tiger_<n>_L / _R by medoid flank
+            dir_names = _cluster_dir_names(cur, session_id, iteration)   # Tiger_<n>_Left / _Right by medoid flank
             finalized = _finalized_labels(cur, session_id)                # finalised at the root, the rest under Nonfinalized/
 
             if not rows:
@@ -2514,7 +2514,7 @@ async def download_clustering_images(
             clusters[cluster_label].append((image_path, image_id))
 
         def archive_dir(cluster_label):
-            """Folder of a cluster inside the zip: Unknowns for outliers; Tiger_<n>_<G>_<L|R> at the root for a
+            """Folder of a cluster inside the zip: Unknowns for outliers; Tiger_<n>_<G>_<Left|Right> at the root for a
             finalised cluster, the same naming under Nonfinalized/ otherwise."""
             if cluster_label == -1:
                 return "Unknowns"
@@ -2681,7 +2681,7 @@ async def download_representatives(
     user_id: int = Depends(get_current_user)
 ):
     """One original photo per finalised cluster, the representative, in a flat zip named
-    Tiger_<cluster>_<G>_<L|R>_<file> (G the gender letter, L|R the medoid's flank, each omitted when absent;
+    Tiger_<cluster>_<G>_<Left|Right>_<file> (G the gender letter, Left|Right the medoid's flank, each omitted when absent;
     the same prefix as the images zip's folder). Clusters not finalised are not included."""
     conn = get_db_connection()
     try:
@@ -2707,7 +2707,7 @@ async def download_representatives(
 
             # One row per finalised cluster: the user's chosen representative while valid, else the medoid
             reps, _ = _representatives(cur, session_id, iteration)
-            dir_names = _cluster_dir_names(cur, session_id, iteration)   # Tiger_<n>_L / _R by medoid flank
+            dir_names = _cluster_dir_names(cur, session_id, iteration)   # Tiger_<n>_Left / _Right by medoid flank
             finalized = _finalized_labels(cur, session_id)
             shown = {label: r["shown"] for label, r in reps.items() if label in finalized}
             path_of = {}
