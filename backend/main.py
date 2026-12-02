@@ -126,6 +126,41 @@ def _log_startup_summary():
         logger.warning(f"GPU: unavailable ({e})")
 
 
+def _unstick_sessions():
+    """Sessions a restart or crash left mid-job. Jobs run inside this process, so at startup nothing
+    can still be running. A session at 'processing' that has clustering results goes back to
+    'completed': an interrupted recluster stored nothing, because a round's rows go in with one commit.
+    A session at 'processing' or 'uploading' without results goes to 'failed'. Only the status column
+    is changed, and every session touched is logged. Assumes one server process (no --workers, and no
+    second backend on the same database)."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE reid_sessions s SET processing_status = 'completed'
+                WHERE s.processing_status = 'processing'
+                  AND EXISTS (SELECT 1 FROM cluster_assignments ca WHERE ca.session_id = s.id)
+                RETURNING s.id
+            """)
+            resumed = [row[0] for row in cur.fetchall()]
+            # What is still at 'processing' now has no results
+            cur.execute("""
+                UPDATE reid_sessions SET processing_status = 'failed'
+                WHERE processing_status IN ('processing', 'uploading')
+                RETURNING id
+            """)
+            failed = [row[0] for row in cur.fetchall()]
+        conn.commit()
+    finally:
+        conn.close()
+    for session_id in resumed:
+        logger.warning(f"Session {session_id} was left at 'processing' by a restart; it has results, set back to 'completed'")
+    for session_id in failed:
+        logger.warning(f"Session {session_id} was left mid-upload by a restart; it has no results, set to 'failed'")
+    if not resumed and not failed:
+        logger.info("No session was left mid-job by the last shutdown")
+
+
 @app.on_event("startup")
 async def startup_event():
     logger.info("Checking database configuration...")
@@ -141,6 +176,11 @@ async def startup_event():
         _log_startup_summary()
     except Exception as e:
         logger.warning(f"Startup summary failed: {e}")
+
+    try:
+        _unstick_sessions()
+    except Exception as e:
+        logger.warning(f"Checking for sessions left mid-job failed: {e}")
 
 
 # Auth router
