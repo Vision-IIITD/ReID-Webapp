@@ -250,7 +250,8 @@ async def upload_reid_images(
         folder_path = create_session_folder(session_id)
         query_originals_path = os.path.join(folder_path, "originals", "query")
         
-        logger.info(f"Extracting query set: {query_set.filename}")
+        logger.info(f"Extracting query set: {query_set.filename}, {(query_set.size or 0) / 1e6:.0f} MB; "
+                    f"free disk {shutil.disk_usage(folder_path).free / 1e9:.1f} GB")
         query_files = extract_archive(query_set, query_originals_path)
         if not query_files:
             raise HTTPException(status_code=400, detail="No images found in query archive")

@@ -26,6 +26,11 @@ LOGGING_CONFIG = {
             "level": "DEBUG",
             "propagate": True,
         },
+        # uvicorn's own lines (startup, errors, one line per request) in the same dated format.
+        # uvicorn sets its loggers up before it imports the app, so this replaces its handlers.
+        "uvicorn": {"handlers": ["console"], "level": "INFO", "propagate": False},
+        "uvicorn.error": {"level": "INFO"},
+        "uvicorn.access": {"handlers": ["console"], "level": "INFO", "propagate": False},
     },
 }
 dictConfig(LOGGING_CONFIG)
