@@ -47,14 +47,16 @@ CLUSTER_GENDERS = ["Male", "Female", "Lactating Female", "Cub", "Unknown"]
 GENDER_LETTER = {"Male": "M", "Female": "F", "Lactating Female": "L", "Cub": "C", "Unknown": "U"}
 
 # Local ID Matching (GET / POST /local-match): the source its cluster_feedback rows carry, and how many
-# ranked candidates the listing sends per finalised cluster (the page shows the first few of them)
+# ranked candidates the listing sends per finalised cluster (the page shows the first few of them).
+# None = no cap, every eligible outlier is sent; a number brings the cap back (it was 100)
 LOCAL_MATCH_SOURCE = 'local_match'
-LOCAL_MATCH_CANDIDATES_SENT = 100
+LOCAL_MATCH_CANDIDATES_SENT = None
 
 # Local ID Matching lists the outliers from the medoid's camera station first. A camera-trap file name
 # starts with its camera code, "<station number><A|B>_" (23B_P322.jpg: station 23, camera B); both
 # cameras of a station count as that station. LOCAL_MATCH_SIDE_SENT: places each side of the list has,
-# the same station and the rest; a side with fewer leaves its places to the other
+# the same station and the rest, while LOCAL_MATCH_CANDIDATES_SENT is a number; a side with fewer
+# leaves its places to the other
 CAMERA_CODE = re.compile(r'^(\d+)[AB]_')
 LOCAL_MATCH_SIDE_SENT = 50
 
@@ -2044,6 +2046,7 @@ def _local_match_payload(cur, session_id, iteration, state, with_candidates):
         # Camera station of every image, from its file name: outliers from the medoid's station are listed first
         cur.execute("SELECT id, image_path FROM uploaded_images WHERE session_id = %s", (session_id,))
         station_of = {image_id: _station_of(path) for image_id, path in cur.fetchall()}
+        cap = LOCAL_MATCH_CANDIDATES_SENT                               # None: no cap
         for label in state.final_labels:
             medoid_id = state.medoid_of[label]
             if medoid_id not in id_to_idx:
@@ -2066,12 +2069,15 @@ def _local_match_payload(cur, session_id, iteration, state, with_candidates):
                     same.append(entry)
                 else:
                     others.append(entry)
-                if len(others) >= LOCAL_MATCH_CANDIDATES_SENT and (
-                        station is None or len(same) >= LOCAL_MATCH_CANDIDATES_SENT):
+                if cap is not None and len(others) >= cap and (station is None or len(same) >= cap):
                     break
-            # Same station first. Each side has LOCAL_MATCH_SIDE_SENT places; a side with fewer leaves the rest to the other
-            n_same = min(len(same), max(LOCAL_MATCH_SIDE_SENT, LOCAL_MATCH_CANDIDATES_SENT - len(others)))
-            candidates[label] = same[:n_same] + others[:LOCAL_MATCH_CANDIDATES_SENT - n_same]
+            # Same station first, then the rest. Without a cap every eligible outlier is listed. With one,
+            # each side has LOCAL_MATCH_SIDE_SENT places and a side with fewer leaves the rest to the other
+            if cap is None:
+                candidates[label] = same + others
+            else:
+                n_same = min(len(same), max(LOCAL_MATCH_SIDE_SENT, cap - len(others)))
+                candidates[label] = same[:n_same] + others[:cap - n_same]
 
     listed = sorted({c[0] for rows in candidates.values() for c in rows}
                     | {m["image_id"] for rows in matched.values() for m in rows})

@@ -24,9 +24,9 @@ const feedbackRowsToMap = (rows) => {
 // Gender labels a finalised cluster may carry; must match CLUSTER_GENDERS in reid.py
 const CLUSTER_GENDERS = ['Male', 'Female', 'Lactating Female', 'Cub', 'Unknown'];
 // Local ID Matching: open candidates shown per cluster, and how many the server sends at most
-// (must match LOCAL_MATCH_CANDIDATES_SENT in reid.py)
+// (must match LOCAL_MATCH_CANDIDATES_SENT in reid.py; Infinity = no cap, the server sends them all)
 const LOCAL_MATCH_SHOWN = 9;
-const LOCAL_MATCH_SENT = 100;
+const LOCAL_MATCH_SENT = Infinity;
 // Rows the system applies when it writes them (finalise lock rows, Local ID Matching must-links) are
 // not pending answers: they do not count for Recluster and do not block the downloads
 const isPendingAnswer = (f) => f.source !== 'finalize' && f.source !== 'local_match';
