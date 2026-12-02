@@ -56,6 +56,7 @@ const Collage = () => {
   const [currentIteration, setCurrentIteration] = useState(0);
   const [clusterFeedback, setClusterFeedback] = useState({});  // {"imageId:medoidId": {imageId, medoidId, isCorrect}}
   const answersInFlight = useRef(new Set());                   // "imageId:medoidId" of grid answers whose save / undo request is running
+  const expectedIteration = useRef(null);                      // the round a recluster started from this page should produce
   const [clusterSummary, setClusterSummary] = useState(null);  // Summary stats from API
   const [finalized, setFinalized] = useState({});          // {cluster_label: gender | null}, mirrored from the server
   const [collapsed, setCollapsed] = useState(new Set());   // cluster numbers shown as one header line
@@ -158,6 +159,13 @@ const Collage = () => {
         console.log("Processing complete, rendering results");
 
         setProcessing(false);
+
+        // A recluster started from this page that ended without its new round failed on the server;
+        // the session is back at the previous round
+        if (expectedIteration.current !== null && (data.iteration ?? 0) < expectedIteration.current) {
+          alert('The recluster did not complete; the session is unchanged at its previous round. Check the server log.');
+        }
+        expectedIteration.current = null;
 
         // Fetch feedback data once processing is complete
         try {
@@ -475,12 +483,21 @@ const Collage = () => {
         body: JSON.stringify({ session_id: sessionId })
       });
 
-      if (!response.ok) {
-        throw new Error('Failed to refine clustering');
-      }
+      if (response.status === 409) {
+        // Another recluster of this session is running (a second tab, or someone on the same login):
+        // say so and wait for that one; its results show when it has finished
+        let detail = 'This session is already being processed';
+        try { detail = (await response.json()).detail || detail; } catch (e) { /* keep the default */ }
+        alert(detail);
+      } else {
+        if (!response.ok) {
+          throw new Error('Failed to refine clustering');
+        }
 
-      const result = await response.json();
-      console.log('Refinement started:', result);
+        const result = await response.json();
+        console.log('Refinement started:', result);
+        expectedIteration.current = result.next_iteration;   // fetchResults reports it if this round never arrives
+      }
 
       // Clear feedback and refresh results
       setClusterFeedback({});

@@ -1243,6 +1243,7 @@ async def refine_clustering(
 ):
     """Refine clustering based on user feedback"""
     conn = get_db_connection()
+    claimed = False     # set once this request has moved the session to 'processing'
     try:
         with conn.cursor() as cur:
             # Verify ownership and clustering mode
@@ -1268,13 +1269,22 @@ async def refine_clustering(
             # Feedback is already stored, one row per click (POST /cluster-feedback); nothing is
             # rewritten here, so each row keeps the iteration it was given in.
 
-            # Update session status to 'processing' immediately (before background task starts)
-            # This prevents race condition where frontend polls before background task updates status
+            # Claim the session: 'completed' -> 'processing', at once, before the background task starts
+            # (the page polls right away). Only one recluster may run per session: a second one would
+            # read the same latest iteration and store every row of the new round twice, which breaks
+            # the session for good. No row changed means it is not 'completed': a recluster or the
+            # upload pipeline is still running.
             cur.execute(
-                "UPDATE reid_sessions SET processing_status = 'processing' WHERE id = %s",
+                "UPDATE reid_sessions SET processing_status = 'processing' "
+                "WHERE id = %s AND processing_status = 'completed'",
                 (request.session_id,)
             )
+            if cur.rowcount != 1:
+                conn.rollback()
+                raise HTTPException(status_code=409,
+                                    detail="This session is already being processed; wait for it to finish, then recluster")
             conn.commit()
+            claimed = True
 
             # Get all feedback for this session (cumulative)
             cur.execute("""
@@ -1348,6 +1358,18 @@ async def refine_clustering(
         logger.error(f"Clustering refinement error: {str(e)}", exc_info=True)
         if conn:
             conn.rollback()
+            if claimed:
+                # Nothing was started: give the session back, or it would stay at 'processing'
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE reid_sessions SET processing_status = 'completed' "
+                            "WHERE id = %s AND processing_status = 'processing'",
+                            (request.session_id,)
+                        )
+                    conn.commit()
+                except Exception:
+                    pass
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         if conn:
@@ -1405,9 +1427,14 @@ def _run_clustering_refinement(session_id: str, iteration: int, ml_pairs: List, 
 
     except Exception as e:
         logger.error(f"Clustering refinement failed: {str(e)}", exc_info=True)
+        # The previous round is intact (a round's rows are stored in one commit), so the session goes
+        # back to 'completed' and stays usable. 'failed' would lock it out of its results page for good.
+        logger.error(f"Recluster of session {session_id} to iteration {iteration} failed; "
+                     f"the session stays at its previous round")
         try:
+            conn.rollback()
             with conn.cursor() as cur:
-                cur.execute("UPDATE reid_sessions SET processing_status = 'failed' WHERE id = %s", (session_id,))
+                cur.execute("UPDATE reid_sessions SET processing_status = 'completed' WHERE id = %s", (session_id,))
                 conn.commit()
         except:
             pass
