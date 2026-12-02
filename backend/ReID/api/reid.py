@@ -32,7 +32,7 @@ def debug_log(msg):
 
 router = APIRouter()
 
-MAX_FILE_SIZE = 1 * 1024 * 1024 * 1024  # 1 GB , to limit the file size upload
+MAX_FILE_SIZE = 5 * 1024 * 1024 * 1024  # 1 GB , to limit the file size upload
 
 # Word the image downloads append to a cluster's folder (Tiger_<n>_Left/) and representative file
 # prefix (Tiger_<n>_Left_<file>), from the computed medoid's flank: the flank the suggestion filter
@@ -216,7 +216,7 @@ async def upload_reid_images(
     if not validate_file_size(query_set):
         raise HTTPException(
             status_code=400, 
-            detail="Query set file exceeds the 1GB size limit"
+            detail="Query set file exceeds the 5GB size limit"
         )
 
     if clear_previous:
