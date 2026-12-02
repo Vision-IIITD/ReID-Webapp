@@ -1,6 +1,8 @@
 # Values read from ./.env (next to this file, gitignored by "*.env"):
 #   POSTGRES_PASSWORD  required, must equal DB_PASSWORD in backend/.env
 #   FRONTEND_PORT      optional, host port for the web UI (default 3000)
+#   REID_IMAGE_REPO    optional, Docker Hub repository of the two app images, e.g. myuser/reid-webapp
+#   REID_VERSION       optional, version in the image tags, e.g. 0.2.0 (backend-0.2.0, frontend-0.2.0)
 
 services:
   db:
@@ -21,6 +23,9 @@ services:
     restart: unless-stopped
 
   backend:
+    # The name the image is built as, pushed as and pulled as (miscMarkDownFiles/DOCKERHUB_DEPLOYMENT.md).
+    # Both values unset: a local image, reid-webapp:backend-local, built here and never pushed.
+    image: ${REID_IMAGE_REPO:-reid-webapp}:backend-${REID_VERSION:-local}
     build: ./backend
     container_name: backend
     env_file:
@@ -47,6 +52,7 @@ services:
     restart: unless-stopped
 
   frontend:
+    image: ${REID_IMAGE_REPO:-reid-webapp}:frontend-${REID_VERSION:-local}
     build: ./frontend
     container_name: frontend
     env_file:
