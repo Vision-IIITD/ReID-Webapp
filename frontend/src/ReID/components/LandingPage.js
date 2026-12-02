@@ -4,6 +4,10 @@ import './LandingPage.css';
 import Header from "../../Common/Header.js";
 import { apiFetch, handleUnauthorized } from "../../Common/session";
 
+// The session list's Delete button is hidden for now: deleting fails for some sessions, and the fix is
+// planned for a later version. Set to true to show it again; the handler and the route are unchanged.
+const SESSION_DELETE_ENABLED = false;
+
 const LandingPage = () => {
   const [selectedModel, setSelectedModel] = useState('miewid');
   const [selectedSpecies, setSelectedSpecies] = useState('');
@@ -396,7 +400,7 @@ const LandingPage = () => {
                       <div>Model</div>
                       <div>Status</div>
                       <div>Images</div>
-                      <div>Actions</div>
+                      <div>{SESSION_DELETE_ENABLED ? 'Actions' : ''}</div>
                     </div>
                     
                     {sessions.map(session => (
@@ -417,12 +421,14 @@ const LandingPage = () => {
                           {session.use_global_gallery ? ' | Global Gallery' : ` | G:${session.gallery_count}`}
                         </div>
                         <div className="session-actions">
-                          <button
-                            className="delete-button"
-                            onClick={(e) => handleDeleteSession(session.id, e)}
-                          >
-                            Delete
-                          </button>
+                          {SESSION_DELETE_ENABLED && (
+                            <button
+                              className="delete-button"
+                              onClick={(e) => handleDeleteSession(session.id, e)}
+                            >
+                              Delete
+                            </button>
+                          )}
                         </div>
                       </div>
                     ))}
