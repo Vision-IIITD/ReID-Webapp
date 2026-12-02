@@ -10,7 +10,7 @@ from starlette.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from Common.db.initialize_database import initialize_database
-from Common.shared_utils import logger, DB_CONFIG, UPLOAD_DIR, REID_UPLOAD_DIR
+from Common.shared_utils import logger, DB_CONFIG, UPLOAD_DIR, REID_UPLOAD_DIR, get_db_connection
 from Common.api.auth import router as auth_router, renew_access_token, SECRET_KEY, ALGORITHM
 
 from ReID.api.reid import router as reid_router
@@ -26,15 +26,37 @@ origins = [
     "http://127.0.0.1:3012"
 ]
 
+_usernames = {}     # user id -> username, filled when a user is first seen; used by the request log line only
+
+
 def _request_user(request: Request):
-    """User id from the login cookie, for the request log line; '-' when there is none or it is not valid."""
+    """Who sent the request, for the request log line: "name(id)" from the login cookie, "-" when
+    there is no valid login. The cookie carries only the id, so the name is read from the database
+    once per user and kept in memory; if that fails, the line shows the id alone."""
     token = request.cookies.get("access_token")
     if not token:
         return "-"
     try:
-        return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM]).get("sub", "-")
+        user_id = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM]).get("sub")
     except jwt.PyJWTError:
         return "-"
+    if user_id is None:
+        return "-"
+    if user_id not in _usernames:
+        try:
+            conn = get_db_connection()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT username FROM users WHERE id = %s", (int(user_id),))
+                    row = cur.fetchone()
+            finally:
+                conn.close()
+            if row:
+                _usernames[user_id] = row[0]
+        except Exception:
+            pass
+    name = _usernames.get(user_id)
+    return f"{name}({user_id})" if name else str(user_id)
 
 
 class CustomCORSMiddleware(BaseHTTPMiddleware):
