@@ -2468,6 +2468,32 @@ async def download_clustering_results(
             conn.close()
 
 
+class _ZipStream:
+    """Write-only target for zipfile that keeps nothing: what zipfile writes is collected until the
+    caller takes it. It has tell() and no seek(), so zipfile treats it as a stream and records each
+    file's size after the file's data instead of going back to its header."""
+
+    def __init__(self):
+        self._chunks = []
+        self._position = 0
+
+    def write(self, data):
+        self._chunks.append(bytes(data))
+        self._position += len(data)
+        return len(data)
+
+    def tell(self):
+        return self._position
+
+    def flush(self):
+        pass
+
+    def take(self):
+        data = b"".join(self._chunks)
+        self._chunks = []
+        return data
+
+
 @router.get("/download-clustering-images/{session_id}")
 async def download_clustering_images(
     session_id: str,
@@ -2679,11 +2705,31 @@ async def download_clustering_images(
                     break
                 yield chunk
 
+        def generate_zip_stream():
+            """The ZIP written to the response file by file, so only one photo is in memory at a time
+            (generate_zip_simple above builds the whole archive in memory first). A photo is read in
+            full before its entry is started, so one that cannot be read is skipped cleanly."""
+            target = _ZipStream()
+            with zipfile.ZipFile(target, 'w', zipfile.ZIP_STORED) as zf:
+                zf.writestr("manifest.json", manifest_json)
+                for archive_path, full_path, file_size in file_list:
+                    try:
+                        entry = zipfile.ZipInfo.from_file(full_path, archive_path)   # keeps the file's date, as zf.write does
+                        with open(full_path, 'rb') as f:
+                            data = f.read()
+                    except Exception as e:
+                        logger.error(f"Error adding {full_path} to ZIP: {e}")
+                        continue
+                    zf.writestr(entry, data)
+                    yield target.take()
+            yield target.take()     # the index zipfile writes when the archive is closed
+
         # Return streaming response
         # Note: Not setting Content-Length as ZIP size is hard to predict exactly
         # Browser will show bytes downloaded instead of percentage
         return StreamingResponse(
-            generate_zip_simple(),
+            generate_zip_stream(),
+            # generate_zip_simple(),   # the in-memory version: uncomment this line and comment out the one above to go back
             media_type="application/zip",
             headers={
                 "Content-Disposition": f"attachment; filename=clustering_results_{session_id}_iter{iteration}.zip",
